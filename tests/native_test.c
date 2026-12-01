@@ -50,6 +50,14 @@ static void check_matcher(void)
     packet.captured_us = csi.captured_us = 0x100000001ULL;
     assert(!sensing_match(&m, &csi, csi.captured_us, 100, &out, &sample));
     assert(sensing_match(&m, &packet, packet.captured_us, 100, &out, &sample));
+    /* Two radios may produce the same timestamp; never cross their CSI. */
+    memset(&m, 0, sizeof(m));
+    packet.source_mac[5] = 1;
+    csi.source_mac[5] = 2;
+    assert(!sensing_match(&m, &packet, packet.captured_us, 100, &out, &sample));
+    assert(!sensing_match(&m, &csi, csi.captured_us, 100, &out, &sample));
+    csi.source_mac[5] = 1;
+    assert(sensing_match(&m, &csi, csi.captured_us, 100, &out, &sample));
 }
 
 int main(int argc, char **argv)
@@ -65,9 +73,10 @@ int main(int argc, char **argv)
     assert(sensing_crc16((const uint8_t *)"123456789", 9) == 0x29b1);
     frame = (sensing_frame_t){.type = SENSING_CSI, .seq = 0x12345678, .rx_id = 2, .tx_id = 1,
                             .timestamp_us = 0x0102030405060708ULL, .rssi = -73, .channel = 6,
-                            .first_word_invalid = 1, .csi_len = 4, .csi = {-128, 127, -1, 0}};
+                            .first_word_invalid = 1, .csi_len = 4, .csi = {-128, 127, -1, 0},
+                            .system_id = SENSING_DEFAULT_SYSTEM, .session_id = 1};
     size_t n = sensing_encode(&frame, bytes, sizeof(bytes));
-    assert(n == 31);
+    assert(n == 39);
     assert(!sensing_encode(&frame, bytes, n - 1));
     sensing_frame_t decoded;
     assert(sensing_decode(bytes, n, &decoded));

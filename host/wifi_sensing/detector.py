@@ -31,6 +31,7 @@ class MotionDetector:
         self.threshold: float | None = None
         self.last_timestamp: int | None = None
         self.last_shape: tuple | None = None
+        self.period_us: float | None = None
 
     def update(self, frame: Frame) -> Detection:
         amplitude = np.abs(complex_csi(frame))
@@ -48,8 +49,15 @@ class MotionDetector:
             self.window.clear()
             self.baseline.clear()
             self.threshold = None
-        elif self.last_timestamp is not None and frame.timestamp_us - self.last_timestamp > 1_000_000:
-            self.window.clear()
+            self.period_us = None
+        elif self.last_timestamp is not None:
+            gap = frame.timestamp_us - self.last_timestamp
+            if self.period_us is None:
+                self.period_us = float(gap)
+            elif gap > max(1_000_000, 3 * self.period_us):
+                self.window.clear()
+            else:
+                self.period_us = 0.8 * self.period_us + 0.2 * gap
         self.last_timestamp = frame.timestamp_us
         self.last_shape = amplitude.shape
         self.window.append(amplitude / np.median(amplitude))

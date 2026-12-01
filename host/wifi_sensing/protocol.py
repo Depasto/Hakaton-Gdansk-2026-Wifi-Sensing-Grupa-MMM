@@ -1,17 +1,24 @@
-"""Wire format shared with ESP-Firmware/main/protocol.c (no native padding)."""
+"""CSI v2 wire protocol, with read/write support for legacy v1 captures."""
 from collections import OrderedDict
 from dataclasses import dataclass
 import binascii
 import struct
 
 MAGIC = 0x5343
-VERSION = 1
-REQUEST, CSI = 1, 2
+VERSION = 2
+REQUEST, CSI, HELLO, REGISTER, ACK, ONLINE, OFFLINE, FULL = range(1, 9)
+DEFAULT_SYSTEM = 0x4D4D4D01
 MAX_CSI = 128
-HEADER = struct.Struct("<HBBHIBBQbBBH")
+LEGACY_HEADER = struct.Struct("<HBBHIBBQbBBH")
+HEADER = struct.Struct("<HBBHIBBQbBBHII")
 OVERHEAD = HEADER.size + 2
 MAX_FRAME = OVERHEAD + MAX_CSI
 SYNC = struct.pack("<H", MAGIC)
+STATUS_NAMES = {ONLINE: "satellite_online", OFFLINE: "satellite_offline", FULL: "registry_full"}
+
+
+def satellite_id(value: int) -> bool:
+    return 2 <= value <= 254
 
 
 @dataclass(frozen=True)
@@ -25,41 +32,100 @@ class Frame:
     first_word_invalid: bool
     csi_data: bytes
     frame_type: int = CSI
+    version: int = VERSION
+    system_id: int = DEFAULT_SYSTEM
+    session_id: int = 1
 
     @property
     def direction(self) -> str:
         return f"{self.tx_id}->{self.rx_id}"
 
+    @property
+    def satellite_id(self) -> int:
+        return max(self.rx_id, self.tx_id)
+
+    @property
+    def link_key(self) -> tuple[int, int, int]:
+        return self.system_id, self.session_id, self.satellite_id
+
+    def validate_header(self, n: int) -> None:
+        if self.version not in (1, 2) or not 1 <= self.channel <= 11 or self.first_word_invalid not in (0, 1):
+            raise ValueError("Invalid version, channel or first_word_invalid")
+        if not 0 <= n <= MAX_CSI:
+            raise ValueError("Invalid payload length")
+        if self.version == 1:
+            if self.system_id or self.session_id or (self.rx_id, self.tx_id) not in ((1, 2), (2, 1)):
+                raise ValueError("Invalid legacy identifiers")
+            if self.frame_type not in (REQUEST, CSI):
+                raise ValueError("Invalid legacy frame type")
+        elif not self.system_id or (self.frame_type != HELLO and not self.session_id):
+            raise ValueError("Missing system/session identifier")
+        if self.frame_type != CSI and self.first_word_invalid:
+            raise ValueError("CSI flag on a control frame")
+        kind, rx, tx = self.frame_type, self.rx_id, self.tx_id
+        if kind == HELLO:
+            valid = rx == 1 and tx == 0 and self.session_id == 0 and n == 1
+        elif kind == REQUEST:
+            valid = satellite_id(rx) and tx == 1 and n == 0
+        elif kind == REGISTER:
+            valid = satellite_id(rx) and tx == 1 and n == 4
+        elif kind == ACK:
+            valid = rx == 1 and satellite_id(tx) and n == 0
+        elif kind in (ONLINE, OFFLINE):
+            valid = rx == 0 and satellite_id(tx) and n == 6
+        elif kind == FULL:
+            valid = rx == 0 and tx == 0 and n == 6
+        else:
+            valid = kind == CSI and 4 <= n <= MAX_CSI and n % 2 == 0 and (
+                (rx == 1 and satellite_id(tx)) or (satellite_id(rx) and tx == 1))
+        if not valid:
+            raise ValueError("Invalid type, device IDs or payload length")
+
     def validate(self) -> None:
-        if (self.rx_id, self.tx_id) not in ((1, 2), (2, 1)):
-            raise ValueError("Invalid device IDs")
-        if not 1 <= self.channel <= 11 or self.first_word_invalid not in (0, 1):
-            raise ValueError("Invalid channel or first_word_invalid")
-        n = len(self.csi_data)
-        if self.frame_type == REQUEST:
-            if self.rx_id != 2 or n or self.first_word_invalid:
-                raise ValueError("Invalid request")
-        elif self.frame_type != CSI or not 4 <= n <= MAX_CSI or n % 2:
-            raise ValueError("Invalid CSI length or type")
+        self.validate_header(len(self.csi_data))
+        if self.frame_type == HELLO and self.csi_data != bytes([2]):
+            raise ValueError("HELLO must identify the satellite role")
+        if self.frame_type == REGISTER and not 1000 <= int.from_bytes(self.csi_data, "little") <= 120000:
+            raise ValueError("Invalid registration lease")
 
     def encode(self) -> bytes:
         self.validate()
-        data = HEADER.pack(MAGIC, VERSION, self.frame_type, OVERHEAD + len(self.csi_data),
-                           self.seq_id, self.rx_id, self.tx_id, self.timestamp_us,
-                           self.rssi, self.channel, self.first_word_invalid, len(self.csi_data))
-        data += self.csi_data
+        header = LEGACY_HEADER if self.version == 1 else HEADER
+        fields = (MAGIC, self.version, self.frame_type, header.size + 2 + len(self.csi_data),
+                  self.seq_id, self.rx_id, self.tx_id, self.timestamp_us,
+                  self.rssi, self.channel, self.first_word_invalid, len(self.csi_data))
+        if self.version == 2:
+            fields += (self.system_id, self.session_id)
+        data = header.pack(*fields) + self.csi_data
         return data + struct.pack("<H", binascii.crc_hqx(data, 0xFFFF))
 
 
+def read_header(data: bytes | bytearray) -> tuple[Frame, int, int, int]:
+    magic, version, kind, size, seq, rx, tx, timestamp, rssi, channel, invalid, n = LEGACY_HEADER.unpack_from(data)
+    if magic != MAGIC or version not in (1, 2):
+        raise ValueError("Invalid magic or version")
+    header = LEGACY_HEADER if version == 1 else HEADER
+    system, session = (0, 0) if version == 1 else struct.unpack_from("<II", data, 25)
+    frame = Frame(seq, rx, tx, timestamp, rssi, channel, invalid, b"", kind, version, system, session)
+    frame.validate_header(n)
+    if size != header.size + 2 + n:
+        raise ValueError("Inconsistent lengths")
+    return frame, size, n, header.size
+
+
 def decode(data: bytes) -> Frame:
-    if not OVERHEAD <= len(data) <= MAX_FRAME:
+    if not LEGACY_HEADER.size + 2 <= len(data) <= MAX_FRAME:
         raise ValueError("Invalid frame size")
-    magic, version, kind, length, seq, rx, tx, timestamp, rssi, channel, invalid, n = HEADER.unpack_from(data)
-    if magic != MAGIC or version != VERSION or length != len(data) or n + OVERHEAD != length:
-        raise ValueError("Invalid header")
+    try:
+        frame, size, _, offset = read_header(data)
+    except struct.error as exc:
+        raise ValueError("Incomplete header") from exc
+    if size != len(data):
+        raise ValueError("Invalid frame length")
     if struct.unpack_from("<H", data, len(data) - 2)[0] != binascii.crc_hqx(data[:-2], 0xFFFF):
         raise ValueError("CRC mismatch")
-    frame = Frame(seq, rx, tx, timestamp, rssi, channel, invalid, bytes(data[HEADER.size:-2]), kind)
+    from dataclasses import replace
+    frame = replace(frame, csi_data=bytes(data[offset:-2]))
     frame.validate()
     return frame
 
@@ -79,22 +145,26 @@ class StreamParser:
     def feed(self, chunk: bytes) -> list[Frame]:
         self.buffer.extend(chunk)
         frames = []
-        while len(self.buffer) >= 2:
+        while len(self.buffer) >= 3:
             start = self.buffer.find(SYNC)
             if start < 0:
                 self._discard(len(self.buffer) - int(self.buffer[-1:] == SYNC[:1]))
                 break
             if start:
                 self._discard(start)
-            if len(self.buffer) < HEADER.size:
+            if len(self.buffer) < 3:
                 break
-            _, version, kind, size, _, rx, tx, _, _, channel, invalid, n = HEADER.unpack_from(self.buffer)
-            valid = (version == VERSION and OVERHEAD <= size <= MAX_FRAME and
-                     size == OVERHEAD + n and (rx, tx) in ((1, 2), (2, 1)) and
-                     1 <= channel <= 11 and invalid in (0, 1) and
-                     ((kind == CSI and 4 <= n <= MAX_CSI and n % 2 == 0) or
-                      (kind == REQUEST and rx == 2 and n == 0 and invalid == 0)))
-            if not valid:
+            version = self.buffer[2]
+            if version not in (1, 2):
+                self.bad_frames += 1
+                self._discard(1)
+                continue
+            header = LEGACY_HEADER if version == 1 else HEADER
+            if len(self.buffer) < header.size:
+                break
+            try:
+                _, size, _, _ = read_header(self.buffer)
+            except ValueError:
                 self.bad_frames += 1
                 self._discard(1)
                 continue
@@ -112,27 +182,30 @@ class StreamParser:
 
 
 class PairAssembler:
-    """Bounded pairing by seq_id, retaining completed IDs to suppress duplicates."""
+    """Pair by version/system/session/satellite/channel/seq; never by arrival order."""
 
     def __init__(self, capacity: int = 128) -> None:
         if capacity < 1:
             raise ValueError("capacity must be positive")
         self.capacity = capacity
-        self.pending: OrderedDict[int, dict[int, Frame]] = OrderedDict()
-        self.completed: OrderedDict[int, None] = OrderedDict()
+        self.pending: OrderedDict[tuple, dict[int, Frame]] = OrderedDict()
+        self.completed: OrderedDict[tuple, None] = OrderedDict()
         self.incomplete = 0
 
     def add(self, frame: Frame) -> tuple[Frame, Frame] | None:
-        if frame.frame_type != CSI or frame.seq_id in self.completed:
+        if frame.frame_type != CSI:
             return None
-        directions = self.pending.setdefault(frame.seq_id, {})
+        key = (frame.version, *frame.link_key, frame.channel, frame.seq_id)
+        if key in self.completed:
+            return None
+        directions = self.pending.setdefault(key, {})
         directions.setdefault(frame.rx_id, frame)
         if len(directions) == 2:
-            del self.pending[frame.seq_id]
-            self.completed[frame.seq_id] = None
+            del self.pending[key]
+            self.completed[key] = None
             if len(self.completed) > self.capacity:
                 self.completed.popitem(last=False)
-            return directions[2], directions[1]
+            return directions[frame.satellite_id], directions[1]
         if len(self.pending) > self.capacity:
             self.pending.popitem(last=False)
             self.incomplete += 1

@@ -12,17 +12,23 @@ menu "Wi-Fi Sensing"
         range 1 11
         default 6
     config SENSING_RATE_HZ
-        int "Exchanges per second"
+        int "Total exchanges per second (shared by online satellites)"
         range 1 50
         default 20
     config SENSING_TIMEOUT_MS
         int "Exchange and CSI matching timeout (ms)"
         range 5 100
         default 40
-    config SENSING_MOTHER_MAC
-        string "Mother locally administered MAC"
-        default "02:4D:4D:4D:00:01"
-    config SENSING_SATELLITE_MAC
-        string "Satellite locally administered MAC"
-        default "02:4D:4D:4D:00:02"
+    config SENSING_SYSTEM_ID
+        hex "System identifier (same on mother and all satellites)"
+        range 0x1 0xffffffff
+        default 0x4d4d4d01
+    config SENSING_MAX_SATELLITES
+        int "Maximum remembered satellites"
+        range 1 16
+        default 8
+    config SENSING_OFFLINE_MISSES
+        int "Consecutive failed exchanges before offline"
+        range 2 20
+        default 5
 endmenu

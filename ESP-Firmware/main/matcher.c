@@ -1,4 +1,5 @@
 #include "matcher.h"
+#include <string.h>
 
 bool sensing_match(sensing_matcher_t *m, const sensing_event_t *e,
                    uint64_t now_us, uint64_t timeout_us,
@@ -13,7 +14,8 @@ bool sensing_match(sensing_matcher_t *m, const sensing_event_t *e,
             if (target == MATCHER_SLOTS) target = i;
             continue;
         }
-        if (s->event.rx_timestamp != e->rx_timestamp) continue;
+        if (s->event.rx_timestamp != e->rx_timestamp ||
+            memcmp(s->event.source_mac, e->source_mac, 6)) continue;
         if (s->event.kind == e->kind) return false;
         *packet = e->kind == EVENT_PACKET ? *e : s->event;
         *csi = e->kind == EVENT_CSI ? e->csi : s->event.csi;

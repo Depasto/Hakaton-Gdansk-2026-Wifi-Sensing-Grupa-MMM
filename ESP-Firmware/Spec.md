@@ -2,7 +2,8 @@
 
 ## 1. Cel projektu
 
-Detekcja ruchu człowieka na podstawie dwukierunkowych pomiarów CSI pomiędzy dwoma urządzeniami ESP32.
+Detekcja ruchu człowieka na podstawie dwukierunkowych pomiarów CSI pomiędzy matką
+ESP32 i wieloma satelitami. Wersja v2 rozszerza pierwotny zestaw dwóch urządzeń.
 
 Pozyskiwanie i transmisja danych realizowane są w C, natomiast parsowanie, analiza sygnału i detekcja ruchu w Pythonie.
 
@@ -12,9 +13,11 @@ Pozyskiwanie i transmisja danych realizowane są w C, natomiast parsowanie, anal
 flowchart TD
     A["ESP32 A - Matka"]
     B["ESP32 B - Satelita"]
+    J["ESP32 C i kolejne - Satelity"]
 
     A -->|"ESP-NOW: REQUEST"| B
     B -->|"ESP-NOW: RESPONSE + CSI"| A
+    A <-->|"ESP-NOW: rejestracja i pomiary"| J
 
     A -->|"USB UART - Binary"| C["Python / PySerial"]
     C --> D["Parser binarny"]
@@ -76,7 +79,7 @@ Cała transmisja odbywa się w formacie binarnym.
 
 ESP32 nie generuje CSV. Konwersja do CSV odbywa się opcjonalnie po stronie Pythona i nie jest wymagana do detekcji ruchu.
 
-### Struktura ramki USB v1
+### Struktura ramki USB v2
 
 | Pole | Typ |
 |---|---|
@@ -92,6 +95,8 @@ ESP32 nie generuje CSV. Konwersja do CSV odbywa się opcjonalnie po stronie Pyth
 | channel | uint8_t |
 | first_word_invalid | uint8_t |
 | csi_len | uint16_t |
+| system_id | uint32_t |
+| session_id | uint32_t |
 | csi_data | int8_t[] |
 | crc16 | uint16_t |
 
@@ -102,12 +107,16 @@ ESP32 nie generuje CSV. Konwersja do CSV odbywa się opcjonalnie po stronie Pyth
 - Powiązanie pomiarów przez seq_id.
 - Znaczniki czasu pochodzą z lokalnych zegarów urządzeń.
 
-Implementacja C i parser Python używają wspólnego formatu v1:
-magic = 0x5343, version = 1, frame_type = 1 (REQUEST) lub 2 (CSI/RESPONSE),
-frame_len = 27 + csi_len (cała ramka z CRC), matka = 1, satelita = 2.
+Implementacja C i parser Python używają wspólnego formatu v2:
+magic = 0x5343, version = 2, frame_type = 1 (REQUEST), 2 (CSI/RESPONSE),
+3 (HELLO), 4 (REGISTER), 5 (ACK), 6 (ONLINE), 7 (OFFLINE), 8 (FULL).
+frame_len = 35 + csi_len (cała ramka z CRC), matka = 1, satelity od 2.
+W ramkach sterujących csi_len/csi_data oznaczają payload opisany w README.
+system_id identyfikuje zestaw, session_id jest losowany przez matkę po restarcie.
+Parser Python nadal odczytuje stare pliki v1; firmware radiowe wymaga v2 na obu rolach.
 CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, refin/refout=false, xorout=0;
 CRC obejmuje nagłówek i CSI, jest zapisane little-endian.
-Zbierany jest LLTF do 128 bajtów CSI; maksimum ramki wynosi 155 bajtów.
+Zbierany jest LLTF do 128 bajtów CSI; maksimum ramki v2 wynosi 163 bajty.
 Pełna tabela offsetów i instrukcja uruchomienia: [README.md](README.md).
 
 ## 6. Firmware – C
@@ -126,17 +135,36 @@ Przetwarzanie i transmisja danych powinny odbywać się poza callbackami Wi-Fi.
 
 Logi tekstowe nie powinny zakłócać binarnego strumienia USB.
 
+## 7. Automatyczna rejestracja i wiele satelitów
+
+- Każda płytka używa fabrycznego MAC; wspólny obraz firmware satelity.
+- HELLO zawiera identyfikator protokołu, wersję, system_id, rolę SATELLITE i nonce.
+- Matka przydziela ID, zapisuje MAC → ID w NVS, wysyła REGISTER i czeka na ACK.
+- REGISTER i ACK powtarzają nonce zgłoszenia; ACK potwierdza również sesję matki.
+- Domyślnie 8 zapamiętanych urządzeń, konfigurowalnie do 16; bez automatycznego
+  usuwania offline. Pełny rejestr powoduje status FULL przez USB.
+- Jedna aktywna wymiana, round-robin po online, 20 wymian/s łącznie.
+- Po 5 kolejnych błędach urządzenie offline. Po wygaśnięciu połączenia satelita
+  wraca do zgłoszeń; matka zachowuje jego ID. Rejestracja nie uwierzytelnia sprzętu.
+- CSI i pakiet są kojarzone po MAC źródła i lokalnym timestampie radia.
+
+## 8. Odbiornik komputerowy
+
+- Parowanie po wersji, system_id, session_id, ID satelity, kanale i seq_id.
+- Niezależne detektory i kalibracja obu kierunków dla każdego satelity.
+- Osobne panele wykresu, filtr `--satellite ID`, statusy urządzeń w JSON.
+- CSV obejmuje CSI, BIN pełny strumień; kompatybilność odczytu z v1.
 
 
 ## 9. Parametry początkowe
 
 | Parametr | Proponowana wartość |
 |---|---|
-| Protokół | ESP-NOW Unicast |
+| Protokół | ESP-NOW Unicast; broadcast dla HELLO |
 | Pasmo | 2,4 GHz |
 | Kanał | 6 |
 | Szerokość kanału | 20 MHz |
-| Częstotliwość wymian | 20 Hz |
+| Częstotliwość wymian | 20 Hz łącznie, dzielone między aktywne satelity |
 | Power Save | Wyłączony |
 | Aktywne wymiany | 1 |
 | USB UART | 921600 baud |
@@ -158,9 +186,12 @@ Parametry wymagają weryfikacji na rzeczywistym sprzęcie.
 - [x] Ustalenie architektury dwukierunkowej
 - [x] Wybór transmisji binarnej
 - [x] Podział odpowiedzialności C / Python
-- [x] Uzgodnienie dokładnego formatu ramki (wspólna implementacja C/Python v1)
+- [x] Uzgodnienie dokładnego formatu ramki (C/Python v2, odczyt v1 w Pythonie)
 - [x] Implementacja firmware matki (kompilacja ESP-IDF 6.0; test sprzętowy poniżej)
 - [x] Implementacja firmware satelity (kompilacja ESP-IDF 6.0; test sprzętowy poniżej)
+- [x] Automatyczna rejestracja, trwałe ID i odpytywanie wielu satelitów
+- [x] Rozdzielenie pomiarów, kalibracji i wykresów według satelity
+- [ ] Test radiowy z co najmniej dwoma satelitami na firmware v2
 - [ ] Test komunikacji ESP-NOW
 - [ ] Pozyskanie obu strumieni CSI
 - [x] Implementacja parsera binarnego

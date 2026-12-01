@@ -24,14 +24,40 @@ uint16_t sensing_crc16(const uint8_t *data, size_t len)
     return crc;
 }
 
+void sensing_set_u32(uint8_t *out, uint32_t value) { put_le(out, value, 4); }
+uint32_t sensing_get_u32(const uint8_t *data) { return (uint32_t)get_le(data, 4); }
+bool sensing_satellite_id(uint8_t id) { return id >= 2 && id <= 254; }
+
 static bool valid(const sensing_frame_t *f)
 {
     if (f->channel < 1 || f->channel > 11 || f->first_word_invalid > 1) return false;
-    if (!((f->rx_id == 1 && f->tx_id == 2) || (f->rx_id == 2 && f->tx_id == 1))) return false;
-    if (f->type == SENSING_REQUEST)
-        return f->rx_id == 2 && f->csi_len == 0 && !f->first_word_invalid;
-    return f->type == SENSING_CSI && f->csi_len >= 4 &&
-           f->csi_len <= SENSING_MAX_CSI && f->csi_len % 2 == 0;
+    if (!f->system_id || f->csi_len > SENSING_MAX_CSI) return false;
+    if (f->type == SENSING_HELLO)
+        return f->rx_id == 1 && f->tx_id == 0 && f->session_id == 0 &&
+               !f->first_word_invalid && f->csi_len == 1 && f->csi[0] == SENSING_ROLE_SATELLITE;
+    if (!f->session_id) return false;
+    if (f->type != SENSING_CSI && f->first_word_invalid) return false;
+    switch (f->type) {
+    case SENSING_REQUEST:
+        return sensing_satellite_id(f->rx_id) && f->tx_id == 1 && f->csi_len == 0;
+    case SENSING_REGISTER:
+        return sensing_satellite_id(f->rx_id) && f->tx_id == 1 && f->csi_len == 4 &&
+               sensing_get_u32((const uint8_t *)f->csi) >= 1000 &&
+               sensing_get_u32((const uint8_t *)f->csi) <= 120000;
+    case SENSING_ACK:
+        return f->rx_id == 1 && sensing_satellite_id(f->tx_id) && f->csi_len == 0;
+    case SENSING_ONLINE:
+    case SENSING_OFFLINE:
+        return f->rx_id == 0 && sensing_satellite_id(f->tx_id) && f->csi_len == 6;
+    case SENSING_FULL:
+        return f->rx_id == 0 && f->tx_id == 0 && f->csi_len == 6;
+    case SENSING_CSI:
+        return ((f->rx_id == 1 && sensing_satellite_id(f->tx_id)) ||
+                (sensing_satellite_id(f->rx_id) && f->tx_id == 1)) &&
+               f->csi_len >= 4 && f->csi_len % 2 == 0;
+    default:
+        return false;
+    }
 }
 
 size_t sensing_encode(const sensing_frame_t *f, uint8_t *out, size_t capacity)
@@ -51,6 +77,8 @@ size_t sensing_encode(const sensing_frame_t *f, uint8_t *out, size_t capacity)
     out[21] = f->channel;
     out[22] = f->first_word_invalid;
     put_le(out + 23, f->csi_len, 2);
+    put_le(out + 25, f->system_id, 4);
+    put_le(out + 29, f->session_id, 4);
     memcpy(out + SENSING_HEADER_LEN, f->csi, f->csi_len);
     put_le(out + len - 2, sensing_crc16(out, len - 2), 2);
     return len;
@@ -69,9 +97,10 @@ bool sensing_decode(const uint8_t *data, size_t len, sensing_frame_t *out)
         .rx_id = data[10], .tx_id = data[11],
         .timestamp_us = get_le(data + 12, 8), .rssi = (int8_t)data[20],
         .channel = data[21], .first_word_invalid = data[22], .csi_len = csi_len,
+        .system_id = (uint32_t)get_le(data + 25, 4), .session_id = (uint32_t)get_le(data + 29, 4),
     };
-    if (!valid(&frame)) return false;
     memcpy(frame.csi, data + SENSING_HEADER_LEN, csi_len);
+    if (!valid(&frame)) return false;
     *out = frame;
     return true;
 }

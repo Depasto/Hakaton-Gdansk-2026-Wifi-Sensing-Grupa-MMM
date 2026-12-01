@@ -1,10 +1,9 @@
 import argparse
-from collections import deque
 from contextlib import ExitStack
 import csv
 import json
 import sys
-from .protocol import PairAssembler, StreamParser
+from .protocol import PairAssembler, StreamParser, CSI, FULL, STATUS_NAMES
 
 
 def main() -> None:
@@ -20,31 +19,29 @@ def main() -> None:
     parser.add_argument("--calibration", type=int, default=100, help="Liczba okien kalibracji")
     parser.add_argument("--multiplier", type=float, default=6.0)
     parser.add_argument("--pairs", type=int, help="Zakończ po podanej liczbie pełnych par")
+    parser.add_argument("--satellite", type=int, help="Odbieraj/analizuj tylko wskazane ID satelity")
     args = parser.parse_args()
     if args.baud <= 0 or (args.pairs is not None and args.pairs <= 0):
         parser.error("--baud i --pairs muszą być dodatnie")
+    if args.satellite is not None and not 2 <= args.satellite <= 254:
+        parser.error("ID satelity musi być w zakresie 2–254")
     # Prevent truncating a replay file, or opening both exports onto the same file.
     from pathlib import Path
     paths = [Path(p).resolve() for p in (args.input, args.bin, args.csv) if p]
     if len(set(paths)) != len(paths):
         parser.error("Pliki wejściowe i wyjściowe muszą być różne")
-    from .detector import MotionDetector
+    from .multi import MultiDetector
     try:
-        detectors = [MotionDetector(args.window, args.calibration, args.multiplier) for _ in range(2)]
+        detectors = MultiDetector(args.window, args.calibration, args.multiplier)
     except ValueError as exc:
         parser.error(str(exc))
     stream, pairs = StreamParser(), PairAssembler()
     count = 0
     plot = None
     if args.plot:
-        import matplotlib.pyplot as plt
-        plt.ion()
-        fig, ax = plt.subplots()
-        ax.set(xlabel="Numer pary", ylabel="Wariancja amplitudy", title="Kalibracja: bez ruchu")
-        lines = [ax.plot([], [], label=label)[0] for label in ("A → B", "B → A", "Próg A → B", "Próg B → A")]
-        ax.legend()
-        plot = fig, ax, lines, [deque(maxlen=400) for _ in range(5)]
-    print("Kalibracja wymaga pustego pomieszczenia lub braku ruchu przez ok. 6 s (20 Hz).", file=sys.stderr)
+        from .plot import LivePlot
+        plot = LivePlot()
+    print("Kalibracja każdego satelity wymaga braku ruchu. Przy 20 wymianach/s łącznie: około 6 s × liczba satelitów.", file=sys.stderr)
     try:
         with ExitStack() as stack:
             if args.port:
@@ -60,45 +57,48 @@ def main() -> None:
             binary = stack.enter_context(open(args.bin, "wb")) if args.bin else None
             table = csv.writer(stack.enter_context(open(args.csv, "w", newline=""))) if args.csv else None
             if table:
-                table.writerow(["seq_id", "rx_id", "tx_id", "timestamp_us", "rssi", "channel",
+                table.writerow(["version", "system_id", "session_id", "satellite_id", "seq_id", "rx_id", "tx_id", "timestamp_us", "rssi", "channel",
                                 "first_word_invalid", "csi_len", "csi_imag_real"])
             while args.pairs is None or count < args.pairs:
-                if plot and not plt.fignum_exists(plot[0].number):
+                if plot and not plot.is_open():
                     break
                 chunk = handle.read(min(max(handle.in_waiting, 1), 4096) if args.port else 4096)
                 if not chunk:
                     if not args.port:
                         break
                     if plot:
-                        plt.pause(0.001)
+                        plot.idle()
                     continue
                 if binary:
                     binary.write(chunk)
                 for frame in stream.feed(chunk):
-                    if frame.frame_type != 2:
+                    if args.satellite is not None and frame.satellite_id != args.satellite and frame.frame_type != FULL:
+                        continue
+                    if frame.frame_type in STATUS_NAMES:
+                        detectors.status(frame)
+                        if plot:
+                            plot.status(frame)
+                        print(json.dumps({"event": STATUS_NAMES[frame.frame_type], "satellite_id": frame.tx_id,
+                                          "mac": frame.csi_data.hex(":"), "system_id": frame.system_id,
+                                          "session_id": frame.session_id, "registration_nonce": frame.seq_id}), flush=True)
+                        continue
+                    if frame.frame_type != CSI:
                         continue
                     if table:
                         raw = [v if v < 128 else v - 256 for v in frame.csi_data]
-                        table.writerow([frame.seq_id, frame.rx_id, frame.tx_id, frame.timestamp_us, frame.rssi,
+                        table.writerow([frame.version, frame.system_id, frame.session_id, frame.satellite_id,
+                                        frame.seq_id, frame.rx_id, frame.tx_id, frame.timestamp_us, frame.rssi,
                                         frame.channel, int(frame.first_word_invalid), len(raw), json.dumps(raw)])
                     pair = pairs.add(frame)
                     if pair is None:
                         continue
-                    results = [detector.update(f) for detector, f in zip(detectors, pair)]
+                    results = detectors.update(pair)
                     count += 1
-                    print(json.dumps({"seq_id": frame.seq_id,
-                                      "directions": {f.direction: r.__dict__ for f, r in zip(pair, results)}}, allow_nan=False))
+                    print(json.dumps({"seq_id": frame.seq_id, "satellite_id": frame.satellite_id,
+                                      "system_id": frame.system_id, "session_id": frame.session_id,
+                                      "directions": {f.direction: r.__dict__ for f, r in zip(pair, results)}}, allow_nan=False), flush=True)
                     if plot:
-                        fig, ax, lines, history = plot
-                        history[0].append(count)
-                        for values, value in zip(history[1:], [r.score for r in results] + [r.threshold for r in results]):
-                            values.append(float("nan") if value is None else value)
-                        for line, values in zip(lines, history[1:]):
-                            line.set_data(history[0], values)
-                        ax.set_title(" / ".join(r.state for r in results))
-                        ax.relim()
-                        ax.autoscale_view()
-                        plt.pause(0.001)
+                        plot.update(pair, results)
                     if args.pairs is not None and count >= args.pairs:
                         break
     except KeyboardInterrupt:
@@ -107,7 +107,7 @@ def main() -> None:
         print(f"Pary: {count}; błędne ramki: {stream.bad_frames}; odrzucone bajty: {stream.discarded_bytes}; "
               f"niepełne pary: {pairs.incomplete + len(pairs.pending)}; końcowe bajty: {len(stream.buffer)}", file=sys.stderr)
     if count == 0:
-        print("Brak kompletnych pomiarów. Sprawdź role, kanał, zasilanie i oba urządzenia.", file=sys.stderr)
+        print("Brak kompletnych pomiarów. Sprawdź rejestrację, system_id, kanał i zasilanie satelitów.", file=sys.stderr)
 
 
 if __name__ == "__main__":

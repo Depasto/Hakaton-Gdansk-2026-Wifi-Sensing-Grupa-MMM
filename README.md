@@ -4,7 +4,8 @@
 
 ## Opis projektu
 
-System wykrywania ruchu człowieka na podstawie analizy danych CSI (Channel State Information) pozyskiwanych za pomocą ESP32.
+System wykrywania ruchu człowieka na podstawie analizy danych CSI (Channel State Information)
+pozyskiwanych przez matkę ESP32 i automatycznie dołączające satelity.
 
 Projekt realizowany podczas hackathonu Wi-Fi Sensing.
 
@@ -12,7 +13,8 @@ Projekt realizowany podczas hackathonu Wi-Fi Sensing.
 
 ```mermaid
 flowchart TD
-    A[ESP32 Matka] <-->|ESP-NOW REQUEST / RESPONSE| B[ESP32 Satelita]
+    A[ESP32 Matka — ID 1] <-->|ESP-NOW| B[ESP32 Satelita — ID 2]
+    A <-->|ESP-NOW| C[ESP32 Satelita — ID 3 i kolejne]
     A -->|USB UART binarnie - oba kierunki CSI| D[Parsowanie danych - Python]
     D --> E[Przetwarzanie sygnału]
     E --> F[Detekcja ruchu]
@@ -54,10 +56,16 @@ Ostateczny wybór algorytmu nastąpi na podstawie eksperymentów z rzeczywistymi
 
 ## Aktualny status
 
-Zaimplementowano firmware obu ról dla ESP32-WROOM-32 (MOD-08893), parser binarny,
-zapis CSV/BIN oraz bazowy detektor ruchu z wizualizacją Matplotlib.
-Obie role kompilują się z ESP-IDF 6.0. Testy C/Python przechodzą na komputerze.
-Komunikacja radiowa, pozyskanie rzeczywistego CSI i kalibracja wymagają jeszcze testów na płytkach.
+Gałąź `multiSatelite` zawiera firmware v2 dla ESP32-WROOM-32 (MOD-08893):
+automatyczne HELLO/REGISTER/ACK, fabryczne MAC, stałe ID zapisane w NVS matki,
+odpytywanie satelitów kolejno oraz statusy online/offline. Domyślnie 8 zapamiętanych
+satelitów (limit konfigurowalny do 16), 20 wymian/s dzielone między aktywne urządzenia.
+
+Program Python rozróżnia satelity i sesje, ma osobne kalibracje i panele wykresu,
+obsługuje CSV/BIN oraz odczyt starych nagrań v1. Opcja `--satellite ID` wybiera jedno urządzenie.
+Obie role kompilują się z ESP-IDF 6.0; testy C/Python sprawdzają rejestrację i przetwarzanie.
+**Obsługa wielu satelitów wymaga ponownego wgrania firmware v2 na wszystkie płytki
+i weryfikacji radiowej na sprzęcie.** Wcześniejszy test jednej pary dotyczył firmware v1.
 
 Instrukcja budowania, wgrywania i uruchomienia: **[ESP-Firmware/README.md](ESP-Firmware/README.md)**.
 Wymagania projektu: [ESP-Firmware/Spec.md](ESP-Firmware/Spec.md).

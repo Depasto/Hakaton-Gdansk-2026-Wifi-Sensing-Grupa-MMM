@@ -2,6 +2,7 @@ from dataclasses import replace
 import binascii
 import csv
 import json
+import os
 from pathlib import Path
 import random
 import struct
@@ -12,8 +13,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
-from wifi_sensing.protocol import Frame, StreamParser, PairAssembler, decode
+from wifi_sensing.protocol import Frame, StreamParser, PairAssembler, decode, HELLO, REGISTER, ACK, ONLINE, OFFLINE, FULL
 from wifi_sensing.detector import MotionDetector, complex_csi
+from wifi_sensing.multi import MultiDetector
 import numpy as np
 
 
@@ -23,12 +25,55 @@ def sample(seq=1, rx=2, data=None, timestamp=None):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_control_frames_and_role_validation(self):
+        frames = [
+            replace(sample(), frame_type=HELLO, rx_id=1, tx_id=0, session_id=0, csi_data=b"\x02"),
+            replace(sample(), frame_type=REGISTER, csi_data=(5000).to_bytes(4, "little")),
+            replace(sample(rx=1), frame_type=ACK, csi_data=b""),
+            replace(sample(), frame_type=ONLINE, rx_id=0, tx_id=3, csi_data=bytes.fromhex("240102030405")),
+            replace(sample(), frame_type=OFFLINE, rx_id=0, tx_id=254, csi_data=bytes.fromhex("240102030406")),
+            replace(sample(), frame_type=FULL, rx_id=0, tx_id=0, csi_data=bytes.fromhex("240102030407")),
+        ]
+        parser = StreamParser()
+        self.assertEqual(parser.feed(b"".join(f.encode() for f in frames)), frames)
+        for frame in frames:
+            self.assertEqual(decode(frame.encode()), frame)
+        with self.assertRaises(ValueError):
+            replace(frames[0], csi_data=b"\x01").encode()
+        with self.assertRaises(ValueError):
+            replace(frames[1], csi_data=(10).to_bytes(4, "little")).encode()
+
+    def test_v1_recordings_and_mixed_versions(self):
+        old = replace(sample(), version=1, system_id=0, session_id=0)
+        self.assertEqual(len(old.encode()), 155)
+        frames = [old, replace(sample(), rx_id=254), replace(old, rx_id=1, tx_id=2)]
+        parser = StreamParser()
+        blob = b"".join(f.encode() for f in frames)
+        results = []
+        for byte in blob:
+            results += parser.feed(bytes([byte]))
+        self.assertEqual(results, frames)
+        with self.assertRaises(ValueError):
+            replace(old, rx_id=3).encode()
+
+    def test_pairing_isolates_satellites_sessions_groups_and_channels(self):
+        pairs = PairAssembler()
+        originals = [sample(), replace(sample(), rx_id=3),
+                     replace(sample(), session_id=2), replace(sample(), system_id=10),
+                     replace(sample(), channel=7)]
+        for frame in originals:
+            self.assertIsNone(pairs.add(frame))
+        for frame in reversed(originals):
+            response = replace(frame, rx_id=1, tx_id=frame.rx_id)
+            self.assertEqual(pairs.add(response), (frame, response))
+            self.assertIsNone(pairs.add(response))
+
     def test_roundtrip_and_crc_reference(self):
         self.assertEqual(binascii.crc_hqx(b"123456789", 0xFFFF), 0x29B1)
         for n in (4, 16, 128):
             frame = sample(data=bytes(range(n)))
             self.assertEqual(decode(frame.encode()), frame)
-        self.assertEqual(len(sample().encode()), 155)
+        self.assertEqual(len(sample().encode()), 163)
 
     def test_all_fragment_boundaries(self):
         frames = [sample(1), sample(1, rx=1), sample(2)]
@@ -58,10 +103,10 @@ class ProtocolTests(unittest.TestCase):
             del wire[:n]
         self.assertEqual(actual, expected)
         self.assertGreaterEqual(parser.bad_frames, 20)
-        self.assertLess(len(parser.buffer), 155)
+        self.assertLess(len(parser.buffer), 163)
 
     def test_invalid_length_version_and_semantics(self):
-        for offset, value in ((2, 99), (3, 99), (4, 255), (10, 8), (21, 0), (22, 4), (23, 127)):
+        for offset, value in ((2, 99), (3, 99), (4, 255), (10, 0), (21, 0), (22, 4), (23, 127)):
             broken = bytearray(sample().encode())
             broken[offset] = value
             broken[-2:] = struct.pack("<H", binascii.crc_hqx(broken[:-2], 0xFFFF))
@@ -92,6 +137,11 @@ class NativeTests(unittest.TestCase):
                         "-I", str(ROOT / "ESP-Firmware/main"), str(ROOT / "tests/native_test.c"),
                         str(ROOT / "ESP-Firmware/main/protocol.c"), str(ROOT / "ESP-Firmware/main/matcher.c"),
                         "-o", cls.binary], check=True)
+        cls.network_binary = str(Path(cls.temp.name) / "network-tests")
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                        "-I", str(ROOT / "ESP-Firmware/main"), str(ROOT / "tests/network_test.c"),
+                        str(ROOT / "ESP-Firmware/main/network.c"), str(ROOT / "ESP-Firmware/main/protocol.c"),
+                        "-o", cls.network_binary], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -114,8 +164,72 @@ class NativeTests(unittest.TestCase):
         result = subprocess.run([self.binary, "roundtrip"], input=data, capture_output=True)
         self.assertEqual(result.returncode, 2)
 
+    def test_multi_satellite_handshake_scheduler_reconnect_and_persistence(self):
+        subprocess.run([self.network_binary], check=True)
+
+    def test_control_frames_match_c_and_python(self):
+        frames = [
+            replace(sample(), frame_type=HELLO, rx_id=1, tx_id=0, session_id=0, csi_data=b"\x02"),
+            replace(sample(), frame_type=REGISTER, rx_id=9, csi_data=(49000).to_bytes(4, "little")),
+            replace(sample(rx=1), frame_type=ACK, tx_id=9, csi_data=b""),
+            replace(sample(), frame_type=ONLINE, rx_id=0, tx_id=9, csi_data=bytes.fromhex("240102030405")),
+            replace(sample(), frame_type=OFFLINE, rx_id=0, tx_id=9, csi_data=bytes.fromhex("240102030405")),
+            replace(sample(), frame_type=FULL, rx_id=0, tx_id=0, csi_data=bytes.fromhex("240102030405")),
+            replace(sample(), rx_id=254),
+        ]
+        for frame in frames:
+            result = subprocess.run([self.binary, "roundtrip"], input=frame.encode(), capture_output=True, check=True)
+            self.assertEqual(result.stdout, frame.encode())
+        old = replace(sample(), version=1, system_id=0, session_id=0)
+        self.assertEqual(subprocess.run([self.binary, "roundtrip"], input=old.encode(), capture_output=True).returncode, 2)
+
+    def test_rejects_wrong_role_even_with_valid_crc(self):
+        hello = replace(sample(), frame_type=HELLO, rx_id=1, tx_id=0, session_id=0, csi_data=b"\x02")
+        data = bytearray(hello.encode())
+        data[33] = 1
+        data[-2:] = struct.pack("<H", binascii.crc_hqx(data[:-2], 0xffff))
+        with self.assertRaises(ValueError):
+            decode(data)
+        self.assertEqual(subprocess.run([self.binary, "roundtrip"], input=data, capture_output=True).returncode, 2)
+
 
 class DetectorTests(unittest.TestCase):
+    def test_slow_multi_satellite_cadence_can_calibrate(self):
+        detector = MotionDetector(window=2, calibration=10)
+        for i in range(15):
+            result = detector.update(sample(i, timestamp=i * 2_000_000))
+        self.assertEqual(result.state, "quiet")
+
+    def test_independent_detectors_and_status_reset(self):
+        detector = MultiDetector(window=2, calibration=10)
+        a = sample()
+        for i in range(15):
+            a = sample(i)
+            result = detector.update((a, replace(a, rx_id=1, tx_id=2)))
+        self.assertEqual([r.state for r in result], ["quiet", "quiet"])
+        b = replace(sample(), rx_id=3)
+        result = detector.update((b, replace(b, rx_id=1, tx_id=3)))
+        self.assertEqual([r.state for r in result], ["warming_up", "warming_up"])
+        online = replace(a, frame_type=ONLINE, rx_id=0, tx_id=2, seq_id=77, csi_data=b"123456")
+        detector.status(online)
+        detector.status(online)  # Periodic snapshot must not restart calibration.
+        a = sample(15)
+        self.assertEqual(detector.update((a, replace(a, rx_id=1, tx_id=2)))[0].state, "quiet")
+        detector.status(replace(online, frame_type=OFFLINE))
+        self.assertNotIn(a.link_key, detector.detectors)
+        self.assertIn(b.link_key, detector.detectors)
+        detector.status(replace(online, seq_id=78))
+        self.assertEqual(detector.update((a, replace(a, rx_id=1, tx_id=2)))[0].state, "warming_up")
+
+    def test_reboot_resets_both_directions_without_status(self):
+        detector = MultiDetector(window=2, calibration=10)
+        for i in range(15):
+            a = sample(i)
+            detector.update((a, replace(a, rx_id=1, tx_id=2)))
+        a = sample(16, timestamp=0)
+        b = replace(a, rx_id=1, tx_id=2, timestamp_us=800000)
+        self.assertEqual([r.state for r in detector.update((a, b))], ["warming_up", "warming_up"])
+
     def test_iq_signed_values_and_invalid_word(self):
         frame = replace(sample(data=bytes([128, 127, 255, 0, 3, 4])), first_word_invalid=True)
         values = complex_csi(frame)
@@ -147,6 +261,50 @@ class DetectorTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_multi_satellite_plot_headless(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "multi.bin"
+            frames = []
+            for i in range(3):
+                for satellite in (2, 3):
+                    a = replace(sample(i), rx_id=satellite)
+                    frames.extend((a, replace(a, rx_id=1, tx_id=satellite)))
+            frames.append(replace(sample(), frame_type=OFFLINE, rx_id=0, tx_id=3, csi_data=b"123456"))
+            source.write_bytes(b"".join(f.encode() for f in frames))
+            env = dict(os.environ, MPLBACKEND="Agg", MPLCONFIGDIR=temp)
+            result = subprocess.run([sys.executable, "-m", "wifi_sensing", "--input", str(source), "--plot"],
+                                    cwd=ROOT / "host", env=env, capture_output=True, text=True, timeout=30, check=True)
+            self.assertEqual(len(result.stdout.splitlines()), 7)
+
+    def test_multi_satellite_replay_and_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "multi.bin"
+            frames = []
+            for satellite in (2, 3):
+                frames.append(replace(sample(), frame_type=ONLINE, rx_id=0, tx_id=satellite,
+                                      csi_data=bytes([0x24, 1, 2, 3, 4, satellite])))
+            for i in range(15):
+                for satellite in (2, 3):
+                    a = replace(sample(i), rx_id=satellite)
+                    frames.extend((a, replace(a, rx_id=1, tx_id=satellite)))
+            frames.append(replace(frames[1], frame_type=OFFLINE))
+            source.write_bytes(b"".join(f.encode() for f in frames))
+            command = [sys.executable, "-m", "wifi_sensing", "--input", str(source), "--window", "2", "--calibration", "10"]
+            result = subprocess.run(command, cwd=ROOT / "host", capture_output=True, text=True, check=True)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(rows), 33)
+            self.assertEqual(rows[0]["event"], "satellite_online")
+            self.assertEqual(rows[-1]["event"], "satellite_offline")
+            for satellite in (2, 3):
+                measurements = [r for r in rows if r["satellite_id"] == satellite and "directions" in r]
+                self.assertEqual(len(measurements), 15)
+                self.assertEqual(measurements[-1]["directions"][f"1->{satellite}"]["state"], "quiet")
+            result = subprocess.run(command + ["--satellite", "3", "--pairs", "5"], cwd=ROOT / "host",
+                                    capture_output=True, text=True, check=True)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(rows), 6)  # Online event + five pairs.
+            self.assertTrue(all(r["satellite_id"] == 3 for r in rows))
+
     def test_binary_replay_csv_and_pair_limit(self):
         with tempfile.TemporaryDirectory() as temp:
             source, csv_path, copy = [Path(temp) / p for p in ("source.bin", "data.csv", "copy.bin")]

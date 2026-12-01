@@ -79,3 +79,66 @@ Plik jest odczytywany bez odtwarzania oryginalnych odstępów czasowych; wykres 
 ostatnie CSI. `--frames N` ogranicza liczbę wybranych ramek, nie par. `--save`
 zapisuje ostatni wykres i kończy program; dla portu wymaga limitu `--frames N`.
 Zapis PNG nadpisuje wskazany plik. Dostępne zależności są w `host/requirements.txt`.
+
+## Raport ruchu z nagrania CSV
+
+Nagranie zapisane przez `python -m wifi_sensing --port ... --csv nagranie.csv` można
+obejrzeć offline jedną komendą:
+
+```bash
+.venv/bin/python host/plot_csv.py recordings/nagranie.csv
+.venv/bin/python host/plot_csv.py recordings/nagranie.csv --save raport.png
+```
+
+CSV jest odtwarzany przez ten sam `PairAssembler` i `MultiDetector` co program na żywo,
+więc werdykt „ruch / spokój” jest taki sam, jaki pokazałby `wifi_sensing`. Raport ma:
+baner z werdyktem, pasek stanu w czasie (kalibracja, spokój, ruch), wynik detektora
+z progiem dla obu kierunków, mapę cieplną amplitudy podnośnych oraz RSSI. Na stdout
+trafia lista epizodów ruchu w sekundach. Opcje `--window`, `--calibration`,
+`--multiplier` działają jak w CLI; `--satellite ID` wybiera jedno łącze.
+Pierwsze ~6 s nagrania to kalibracja, więc w tym czasie trzeba stać nieruchomo.
+
+### Automatycznie przy każdym nagraniu
+
+Odbiór z portu sam zapisuje CSV i po zakończeniu (`Ctrl+C` albo zamknięcie okna `--plot`)
+tworzy raport PNG obok niego:
+
+```bash
+cd host
+python -m wifi_sensing --port COM7 --plot
+# -> recordings/csi-2026-12-01-23h12.csv oraz recordings/csi-2026-12-01-23h12.png (data i godzina startu)
+```
+
+Okno `--plot` pokazuje na górze duży napis RUCH / BRAK RUCHU / KALIBRACJA, a tło panelu każdego
+satelity ma ten sam kolor. Gdy dwa nagrania zaczną się w tej samej minucie, drugie dostaje końcówkę `-2`.
+`--csv plik.csv` wybiera własną nazwę, `--no-csv` wyłącza zapis, `--no-report` pomija raport.
+Przy odtwarzaniu `--input` CSV powstaje tylko po podaniu `--csv`.
+
+### Filtr mediany kroczącej
+
+Detektor po normalizacji amplitud (podział przez medianę podnośnych) przepuszcza każdą
+podnośną przez przyczynowy filtr mediany kroczącej z ostatnich N pomiarów, osobno dla
+każdego satelity i kierunku. Działa na żywo i w `plot_csv.py`, więc raporty zgadzają się
+z odbiorem. Usuwa pojedyncze skoki pakietów, zanim liczona jest wariancja w oknie.
+Domyślnie `--median 5` (ok. 0,25 s przy 20 wymianach/s); `--median 1` wyłącza filtr.
+
+```bash
+python -m wifi_sensing --port COM7 --plot --median 7
+```
+
+### Opóźnienie okna na żywo
+
+Detektor reaguje w ok. 0–0,1 s na start ruchu i ok. 1 s na jego koniec (okno 20 pomiarów).
+Okno `--plot` odświeża się najwyżej 5 razy/s, ale dane liczy dla każdej pary, więc odczyt
+z portu nie zostaje w tyle. W prawym górnym rogu widać „zaległość odczytu”; czerwona
+(> 1 s) oznacza, że komputer nie nadąża. Szybsze wyjście ze stanu ruchu: `--window 8`
+(ok. 0,4 s, kosztem kilku krótkich fałszywych alarmów).
+
+### Jeden wynik niezależnie od liczby satelitów
+
+Okno `--plot` i raport `plot_csv.py` pokazują jeden stan i jeden „poziom ruchu” (wynik/próg,
+powyżej 1 = ruch), bez podziału na satelity. Każdy kierunek każdego łącza ma własną kalibrację;
+oba kierunki łącza są uśredniane (średnia geometryczna), a z łączy brane jest maksimum
+(`host/wifi_sensing/fusion.py`). Drugi satelita zwiększa więc pokrycie pomieszczenia i nie
+rozmywa ruchu widzianego przez pierwszy. Łącze, które nie odzywa się przez 1,5 s, wypada
+z wyniku; nowe łącze dołącza po swojej kalibracji, nie przełączając stanu na KALIBRACJA.

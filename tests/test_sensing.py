@@ -195,13 +195,13 @@ class NativeTests(unittest.TestCase):
 
 class DetectorTests(unittest.TestCase):
     def test_slow_multi_satellite_cadence_can_calibrate(self):
-        detector = MotionDetector(window=2, calibration=10)
+        detector = MotionDetector(window=2, calibration=10, median=1)
         for i in range(15):
             result = detector.update(sample(i, timestamp=i * 2_000_000))
         self.assertEqual(result.state, "quiet")
 
     def test_independent_detectors_and_status_reset(self):
-        detector = MultiDetector(window=2, calibration=10)
+        detector = MultiDetector(window=2, calibration=10, median=1)
         a = sample()
         for i in range(15):
             a = sample(i)
@@ -222,7 +222,7 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(detector.update((a, replace(a, rx_id=1, tx_id=2)))[0].state, "warming_up")
 
     def test_reboot_resets_both_directions_without_status(self):
-        detector = MultiDetector(window=2, calibration=10)
+        detector = MultiDetector(window=2, calibration=10, median=1)
         for i in range(15):
             a = sample(i)
             detector.update((a, replace(a, rx_id=1, tx_id=2)))
@@ -237,8 +237,21 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(values[2], 4 + 3j)
         self.assertEqual(complex_csi(replace(frame, first_word_invalid=False))[0], 127 - 128j)
 
+    def test_rolling_median_rejects_single_spike_but_keeps_motion(self):
+        detector = MotionDetector(window=4, calibration=10, median=3)
+        for i in range(25):
+            result = detector.update(sample(i))
+        self.assertEqual(result.state, "quiet")
+        spike = np.tile([0, 30], 64).astype(np.int8)
+        spike[5:40:2] = 100
+        states = [detector.update(sample(25, data=spike.tobytes())).state]
+        states += [detector.update(sample(i)).state for i in range(26, 30)]
+        self.assertNotIn("motion", states)  # One corrupted packet is filtered out.
+        states = [detector.update(sample(i, data=spike.tobytes())).state for i in range(30, 33)]
+        self.assertIn("motion", states)  # A sustained change still gets through.
+
     def test_calibration_quiet_motion_and_recovery(self):
-        detector = MotionDetector(window=4, calibration=10)
+        detector = MotionDetector(window=4, calibration=10, median=1)
         for i in range(20):
             result = detector.update(sample(i))
         self.assertEqual(result.state, "quiet")
@@ -251,7 +264,7 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(result.state, "quiet")
 
     def test_gap_restart_and_invalid_data(self):
-        detector = MotionDetector(window=2, calibration=10)
+        detector = MotionDetector(window=2, calibration=10, median=1)
         for i in range(15):
             detector.update(sample(i))
         self.assertEqual(detector.update(sample(100)).state, "warming_up")
@@ -289,7 +302,7 @@ class CliTests(unittest.TestCase):
                     frames.extend((a, replace(a, rx_id=1, tx_id=satellite)))
             frames.append(replace(frames[1], frame_type=OFFLINE))
             source.write_bytes(b"".join(f.encode() for f in frames))
-            command = [sys.executable, "-m", "wifi_sensing", "--input", str(source), "--window", "2", "--calibration", "10"]
+            command = [sys.executable, "-m", "wifi_sensing", "--input", str(source), "--window", "2", "--calibration", "10", "--median", "1"]
             result = subprocess.run(command, cwd=ROOT / "host", capture_output=True, text=True, check=True)
             rows = [json.loads(line) for line in result.stdout.splitlines()]
             self.assertEqual(len(rows), 33)
@@ -311,7 +324,7 @@ class CliTests(unittest.TestCase):
             source.write_bytes(b"Boot\r\n" + b"".join(sample(i, rx).encode() for i in range(20) for rx in (2, 1)))
             result = subprocess.run([sys.executable, "-m", "wifi_sensing", "--input", str(source),
                                      "--csv", str(csv_path), "--bin", str(copy), "--pairs", "5",
-                                     "--window", "2", "--calibration", "10"], cwd=ROOT / "host",
+                                     "--window", "2", "--calibration", "10", "--median", "1"], cwd=ROOT / "host",
                                     capture_output=True, text=True, check=True)
             rows = [json.loads(line) for line in result.stdout.splitlines()]
             self.assertEqual(len(rows), 5)

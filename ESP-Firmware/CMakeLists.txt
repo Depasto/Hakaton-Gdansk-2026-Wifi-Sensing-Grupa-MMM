@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(wifi_sensing)
+if(NOT IDF_TARGET STREQUAL "esp32")
+    message(FATAL_ERROR "This firmware targets ESP32-WROOM-32 (MOD-08893). Use IDF_TARGET=esp32.")
+endif()

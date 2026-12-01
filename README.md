@@ -12,9 +12,8 @@ Projekt realizowany podczas hackathonu Wi-Fi Sensing.
 
 ```mermaid
 flowchart TD
-    A[Nadajnik Wi-Fi] --> B[ESP32]
-    B --> C[Pozyskiwanie CSI - C]
-    C --> D[Parsowanie danych - Python]
+    A[ESP32 Matka] <-->|ESP-NOW REQUEST / RESPONSE| B[ESP32 Satelita]
+    A -->|USB UART binarnie - oba kierunki CSI| D[Parsowanie danych - Python]
     D --> E[Przetwarzanie sygnału]
     E --> F[Detekcja ruchu]
     F --> G[Wizualizacja wyników]
@@ -45,13 +44,23 @@ Ostateczny wybór algorytmu nastąpi na podstawie eksperymentów z rzeczywistymi
 - [x] Utworzenie repozytorium
 - [x] Ustalenie architektury
 - [ ] Wybór algorytmu
-- [ ] Pozyskiwanie i parsowanie CSI
-- [ ] Przetwarzanie sygnału
-- [ ] Implementacja detektora ruchu
-- [ ] Wizualizacja
+- [x] Implementacja pozyskiwania i parsowania CSI
+- [x] Bazowe przetwarzanie sygnału
+- [x] Implementacja detektora ruchu
+- [x] Wizualizacja
+- [ ] Weryfikacja pozyskiwania CSI na dwóch płytkach
 - [ ] Testy i kalibracja
 - [ ] Demonstracja systemu
 
 ## Aktualny status
 
-Burza mózgów i wybór algorytmu detekcji ruchu.
+Zaimplementowano firmware obu ról dla ESP32-WROOM-32 (MOD-08893), parser binarny,
+zapis CSV/BIN oraz bazowy detektor ruchu z wizualizacją Matplotlib.
+Obie role kompilują się z ESP-IDF 6.0. Testy C/Python przechodzą na komputerze.
+Komunikacja radiowa, pozyskanie rzeczywistego CSI i kalibracja wymagają jeszcze testów na płytkach.
+
+Instrukcja budowania, wgrywania i uruchomienia: **[ESP-Firmware/README.md](ESP-Firmware/README.md)**.
+Wymagania projektu: [ESP-Firmware/Spec.md](ESP-Firmware/Spec.md).
+
+Pliki: `ESP-Firmware/main/` — firmware C, `host/wifi_sensing/` — odbiór i analiza Python,
+`tests/` — testy zgodności protokołu i przetwarzania danych.

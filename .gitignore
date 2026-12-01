@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+ESP-Firmware/build*/
+ESP-Firmware/sdkconfig
+ESP-Firmware/sdkconfig.old
+ESP-Firmware/sdkconfig.mother
+ESP-Firmware/sdkconfig.satellite
+ESP-Firmware/sdkconfig.*.old
+recordings/

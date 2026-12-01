@@ -70,5 +70,9 @@ i weryfikacji radiowej na sprzęcie.** Wcześniejszy test jednej pary dotyczył 
 Instrukcja budowania, wgrywania i uruchomienia: **[ESP-Firmware/README.md](ESP-Firmware/README.md)**.
 Wymagania projektu: [ESP-Firmware/Spec.md](ESP-Firmware/Spec.md).
 
+Same CSI bez detektora: **[surowy odczyt i osobny wykres](host/README-CSI.md)**.
+Uruchom `.venv/bin/python host/raw_csi.py --port /dev/ttyUSB0` albo
+`.venv/bin/python host/plot_csi.py --port /dev/ttyUSB0`.
+
 Pliki: `ESP-Firmware/main/` — firmware C, `host/wifi_sensing/` — odbiór i analiza Python,
 `tests/` — testy zgodności protokołu i przetwarzania danych.

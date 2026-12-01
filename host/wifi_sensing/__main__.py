@@ -20,16 +20,30 @@ def main() -> None:
     parser.add_argument("--multiplier", type=float, default=6.0)
     parser.add_argument("--pairs", type=int, help="Zakończ po podanej liczbie pełnych par")
     parser.add_argument("--satellite", type=int, help="Odbieraj/analizuj tylko wskazane ID satelity")
+    parser.add_argument("--device-sensing", metavar="CONFIG", help="Demo: ruch CSI → grupy MAC; konfiguracja DeviceSensing/demo_config.json")
     args = parser.parse_args()
     if args.baud <= 0 or (args.pairs is not None and args.pairs <= 0):
         parser.error("--baud i --pairs muszą być dodatnie")
     if args.satellite is not None and not 2 <= args.satellite <= 254:
         parser.error("ID satelity musi być w zakresie 2–254")
+    if args.device_sensing and (not args.port or args.satellite is None):
+        parser.error("--device-sensing wymaga --port i --satellite; odtwarzanie BIN nie jest zsynchronizowane z Wi-Fi na żywo")
     # Prevent truncating a replay file, or opening both exports onto the same file.
     from pathlib import Path
     paths = [Path(p).resolve() for p in (args.input, args.bin, args.csv) if p]
     if len(set(paths)) != len(paths):
         parser.error("Pliki wejściowe i wyjściowe muszą być różne")
+    demo = None
+    if args.device_sensing:
+        # Also support the established invocation from inside host/.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from DeviceSensing.demo import DemoRuntime
+        try:
+            demo = DemoRuntime(args.device_sensing, args.satellite, output=lambda text: print(text, flush=True))
+            if demo.config_path in paths or demo.store.path.resolve() in paths:
+                parser.error("Eksport CSI nie może nadpisać konfiguracji demo ani zapisanych grup.")
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     from .multi import MultiDetector
     try:
         detectors = MultiDetector(args.window, args.calibration, args.multiplier)
@@ -54,12 +68,18 @@ def main() -> None:
                 handle = stack.enter_context(serial_port)
             else:
                 handle = stack.enter_context(open(args.input, "rb"))
+            if demo is not None:
+                stack.enter_context(demo)
             binary = stack.enter_context(open(args.bin, "wb")) if args.bin else None
             table = csv.writer(stack.enter_context(open(args.csv, "w", newline=""))) if args.csv else None
             if table:
                 table.writerow(["version", "system_id", "session_id", "satellite_id", "seq_id", "rx_id", "tx_id", "timestamp_us", "rssi", "channel",
                                 "first_word_invalid", "csi_len", "csi_imag_real"])
             while args.pairs is None or count < args.pairs:
+                if demo is not None:
+                    demo.tick()
+                    if demo.stop.is_set():
+                        break
                 if plot and not plot.is_open():
                     break
                 chunk = handle.read(min(max(handle.in_waiting, 1), 4096) if args.port else 4096)
@@ -72,6 +92,8 @@ def main() -> None:
                 if binary:
                     binary.write(chunk)
                 for frame in stream.feed(chunk):
+                    if demo is not None and frame.frame_type in STATUS_NAMES:
+                        demo.status(frame)
                     if args.satellite is not None and frame.satellite_id != args.satellite and frame.frame_type != FULL:
                         continue
                     if frame.frame_type in STATUS_NAMES:
@@ -94,15 +116,21 @@ def main() -> None:
                         continue
                     results = detectors.update(pair)
                     count += 1
-                    print(json.dumps({"seq_id": frame.seq_id, "satellite_id": frame.satellite_id,
-                                      "system_id": frame.system_id, "session_id": frame.session_id,
-                                      "directions": {f.direction: r.__dict__ for f, r in zip(pair, results)}}, allow_nan=False), flush=True)
+                    if demo is not None:
+                        demo.detection(pair, results)
+                    else:
+                        print(json.dumps({"seq_id": frame.seq_id, "satellite_id": frame.satellite_id,
+                                          "system_id": frame.system_id, "session_id": frame.session_id,
+                                          "directions": {f.direction: r.__dict__ for f, r in zip(pair, results)}}, allow_nan=False), flush=True)
                     if plot:
                         plot.update(pair, results)
                     if args.pairs is not None and count >= args.pairs:
                         break
     except KeyboardInterrupt:
         pass
+    except (OSError, RuntimeError, ValueError, ImportError) as exc:
+        print(f"Błąd: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     finally:
         print(f"Pary: {count}; błędne ramki: {stream.bad_frames}; odrzucone bajty: {stream.discarded_bytes}; "
               f"niepełne pary: {pairs.incomplete + len(pairs.pending)}; końcowe bajty: {len(stream.buffer)}", file=sys.stderr)

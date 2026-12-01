@@ -8,3 +8,5 @@ ESP-Firmware/sdkconfig.mother
 ESP-Firmware/sdkconfig.satellite
 ESP-Firmware/sdkconfig.*.old
 recordings/
+DeviceSensing/groups.json
+DeviceSensing/groups.json.lock

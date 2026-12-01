@@ -1,0 +1,24 @@
+{
+  "interface": null,
+  "channels": null,
+  "channel_dwell_seconds": 0.1,
+  "infrastructure_macs": [],
+  "groups_file": "groups.json",
+  "analysis": {
+    "pre_seconds": 4,
+    "post_seconds": 6,
+    "quiet_seconds": 2,
+    "cooldown_seconds": 3,
+    "csi_timeout_seconds": 2,
+    "motion_frames": 2,
+    "min_samples": 6,
+    "min_bins": 3,
+    "min_span_seconds": 2,
+    "bin_seconds": 1,
+    "min_peak_rssi": -65,
+    "min_change_db": 4,
+    "max_median_gap_db": 18,
+    "min_correlation": 0.6,
+    "rssi_offsets": {}
+  }
+}

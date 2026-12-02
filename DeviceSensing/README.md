@@ -56,6 +56,14 @@ wpisuje się w interaktywnym terminalu; nie blokują odbioru USB.
 
 ## Zasady analizy i konfiguracja
 
+Detektor CSI hosta używa domyślnie `--multiplier 8` i `--median-window 3`.
+Mediana ostatnich wyników wariancji jest używana w kalibracji, na wykresie
+i w decyzji o ruchu. Okno musi być dodatnie i nieparzyste; `1` wyłącza filtr.
+Większe okno zwiększa wygładzenie i opóźnienie. Filtr czeka na pełne okno,
+a jego historia jest osobna dla każdego kierunku i satelity. Restart, brak
+ciągłości CSI lub niepoprawna próbka czyści tę historię. Te parametry podaje się
+w poleceniu hosta; poniższe ustawienia `analysis` dotyczą grupowania RSSI.
+
 `demo_config.json` wymaga pól `infrastructure_macs`, `groups_file` i `analysis`.
 Opcjonalne `recognized_macs` zawiera do trzech różnych adresów telefonów; obecnie
 wpisane są dwa adresy podane przez użytkownika. Przy uruchomieniu demo z `--plot`
@@ -154,7 +162,7 @@ osoby. W tłumie wiarygodne przypisanie urządzeń może nie być możliwe.
 ```
 
 Testy działają bez ESP, roota i Scapy. Natywne testy C wymagają kompilatora `cc`.
-Po dodaniu komunikatu rozpoznania: **44/44 testy DeviceSensing i 34/34 testy hosta — zaliczone.**
+Po dodaniu filtra medianowego: **44/44 testy DeviceSensing i 40/40 testów hosta — zaliczone.**
 Obejmują bufor i grupowanie, zapis wzorców, parser C/Python, CSI → ruch → grupa,
 utratę raportów, restarty, wykluczenie infrastruktury i wspólne okno wykresu/MAC.
 Sprawdzają domyślne źródło ESP i zgodność wcześniejszego polecenia z `--device-source esp`.

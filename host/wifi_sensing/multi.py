@@ -5,10 +5,10 @@ from .protocol import Frame, ONLINE, OFFLINE
 
 
 class MultiDetector:
-    def __init__(self, window=20, calibration=100, multiplier=8.0):
+    def __init__(self, window=20, calibration=100, multiplier=8.0, median_window=3):
         # Validate options even before the first measurement arrives.
-        MotionDetector(window, calibration, multiplier)
-        self.options = window, calibration, multiplier
+        MotionDetector(window, calibration, multiplier, median_window)
+        self.options = window, calibration, multiplier, median_window
         self.detectors: OrderedDict[tuple, list[MotionDetector]] = OrderedDict()
         self.devices: OrderedDict[tuple, tuple[int, int]] = OrderedDict()
 

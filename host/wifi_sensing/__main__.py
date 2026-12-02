@@ -19,6 +19,8 @@ def main() -> None:
     parser.add_argument("--calibration", type=int, default=100, help="Liczba okien kalibracji")
     parser.add_argument("--multiplier", type=float, default=8.0,
                         help="Mnożnik marginesu progu ruchu (domyślnie 8); większy = mniejsza czułość")
+    parser.add_argument("--median-window", type=int, default=3,
+                        help="Okno mediany wyniku CSI: nieparzyste, domyślnie 3; 1 wyłącza filtr")
     parser.add_argument("--pairs", type=int, help="Zakończ po podanej liczbie pełnych par")
     parser.add_argument("--satellite", type=int, help="Odbieraj/analizuj tylko wskazane ID satelity")
     parser.add_argument("--device-sensing", metavar="CONFIG", help="Demo: ruch CSI → grupy MAC; konfiguracja DeviceSensing/demo_config.json")
@@ -49,7 +51,7 @@ def main() -> None:
             parser.error(str(exc))
     from .multi import MultiDetector
     try:
-        detectors = MultiDetector(args.window, args.calibration, args.multiplier)
+        detectors = MultiDetector(args.window, args.calibration, args.multiplier, args.median_window)
     except ValueError as exc:
         parser.error(str(exc))
     stream, pairs = StreamParser(), PairAssembler()

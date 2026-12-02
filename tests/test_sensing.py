@@ -245,10 +245,91 @@ class DetectorTests(unittest.TestCase):
         raw = np.tile([0, 30], 64).astype(np.int8)
         raw[5:40:2] = 100
         result = detector.update(sample(20, data=raw.tobytes()))
+        self.assertEqual(result.state, "quiet")  # First high score is suppressed.
+        result = detector.update(sample(21))
         self.assertEqual(result.state, "motion")
-        for i in range(21, 26):
+        for i in range(22, 28):
             result = detector.update(sample(i))
         self.assertEqual(result.state, "quiet")
+
+    def test_median_suppresses_isolated_score_but_preserves_sustained_motion(self):
+        filtered = MotionDetector(window=2, calibration=10)
+        unfiltered = MotionDetector(window=2, calibration=10, median_window=1)
+        for i in range(20):
+            filtered.update(sample(i))
+            unfiltered.update(sample(i))
+        changed = bytearray([0, 30] * 64)
+        changed[5:40:2] = bytes([100] * len(changed[5:40:2]))
+        # A step to a different constant signal creates one high variance score.
+        self.assertEqual(unfiltered.update(sample(20, data=bytes(changed))).state, "motion")
+        self.assertEqual(filtered.update(sample(20, data=bytes(changed))).state, "quiet")
+        for i in range(21, 25):
+            self.assertEqual(filtered.update(sample(i, data=bytes(changed))).state, "quiet")
+        # Repeated changes still reach the decision logic, after one extra sample.
+        self.assertEqual(filtered.update(sample(25)).state, "quiet")
+        self.assertEqual(filtered.update(sample(26, data=bytes(changed))).state, "motion")
+        self.assertEqual(filtered.update(sample(27)).state, "motion")
+        for i in range(28, 32):
+            result = filtered.update(sample(i))
+        self.assertEqual(result.state, "quiet")
+
+    def test_median_restarts_after_invalid_gap_reboot_or_shape_change(self):
+        changed = bytearray([0, 30] * 64)
+        changed[5:40:2] = bytes([100] * len(changed[5:40:2]))
+        for reset in ("invalid", "gap", "reboot", "shape"):
+            with self.subTest(reset=reset):
+                detector = MotionDetector(window=2, calibration=10)
+                for i in range(20):
+                    detector.update(sample(i))
+                for i in range(20, 25):
+                    result = detector.update(sample(i, data=bytes(changed) if i % 2 == 0 else None))
+                self.assertEqual(result.state, "motion")
+                start = 25
+                if reset == "invalid":
+                    self.assertEqual(detector.update(sample(25, data=bytes(128))).state, "invalid")
+                    start = 26
+                elif reset == "gap":
+                    start = 100
+                elif reset == "reboot":
+                    start = 0
+                data = bytes([0, 30] * 32) if reset == "shape" else None
+                for i in range(start, start + 3):
+                    self.assertEqual(detector.update(sample(i, data=data)).state, "warming_up")
+                result = detector.update(sample(start + 3, data=data))
+                self.assertEqual(result.score, 0)
+                self.assertEqual(result.state, "calibrating" if reset in ("reboot", "shape") else "quiet")
+
+    def test_median_waits_for_full_window_before_calibration(self):
+        detector = MotionDetector(window=3, calibration=10, median_window=5)
+        for i in range(6):
+            result = detector.update(sample(i))
+            self.assertEqual(result.state, "warming_up")
+            self.assertIsNone(result.score)
+        for i in range(6, 15):
+            result = detector.update(sample(i))
+            self.assertEqual(result.state, "calibrating")
+            self.assertIsNone(result.threshold)
+        self.assertIsNotNone(detector.update(sample(15)).threshold)
+        self.assertEqual(detector.update(sample(16)).state, "quiet")
+
+    def test_median_window_validation(self):
+        for size in (0, -1, 2, 4, True, 3.0, "3"):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                MultiDetector(median_window=size)
+        for size in (1, 3, 5):
+            MultiDetector(median_window=size)
+
+    def test_median_directions_remain_independent(self):
+        detector = MultiDetector(window=2, calibration=10)
+        for i in range(20):
+            a = sample(i)
+            detector.update((a, replace(a, rx_id=1, tx_id=2)))
+        changed = bytearray([0, 30] * 64)
+        changed[5:40:2] = bytes([100] * len(changed[5:40:2]))
+        for i in range(20, 23):
+            a = sample(i, data=bytes(changed) if i % 2 == 0 else None)
+            result = detector.update((a, sample(i, rx=1)))
+        self.assertEqual([r.state for r in result], ["motion", "quiet"])
 
     def test_gap_restart_and_invalid_data(self):
         detector = MotionDetector(window=2, calibration=10)
@@ -261,6 +342,28 @@ class DetectorTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_cli_median_window_controls_decisions_and_rejects_even_sizes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "median.bin"
+            changed = bytearray([0, 30] * 64)
+            changed[5:40:2] = bytes([100] * len(changed[5:40:2]))
+            frames = []
+            for i in range(21):
+                a = sample(i, data=bytes(changed) if i == 20 else None)
+                frames.extend((a, replace(a, rx_id=1, tx_id=2)))
+            source.write_bytes(b"".join(f.encode() for f in frames))
+            command = [sys.executable, "-m", "wifi_sensing", "--input", str(source),
+                       "--window", "2", "--calibration", "10", "--median-window"]
+            for size, state in (("1", "motion"), ("3", "quiet")):
+                result = subprocess.run(command + [size], cwd=ROOT / "host", capture_output=True,
+                                        text=True, timeout=30, check=True)
+                last = json.loads(result.stdout.splitlines()[-1])
+                self.assertTrue(all(d["state"] == state for d in last["directions"].values()))
+            result = subprocess.run(command + ["2"], cwd=ROOT / "host", capture_output=True,
+                                    text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("median_window", result.stderr)
+
     def test_multi_satellite_plot_headless(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "multi.bin"

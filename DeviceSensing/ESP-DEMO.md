@@ -86,6 +86,10 @@ Użyj ID faktycznego satelity z `satellite_online`. Bez `sudo`; źródłem MAC/R
 Domyślny mnożnik progu ruchu wynosi **8** (wcześniej 6). Wyższy mnożnik zwiększa
 margines ponad tłem z kalibracji. Można go ustawić przez `--multiplier 8`;
 po zmianie uruchom program ponownie i podczas kalibracji stój nieruchomo.
+Filtr medianowy wyniku CSI jest domyślnie włączony z oknem **3**. Dopisek
+`--median-window 5` mocniej wygładza wynik, a `--median-window 1` wyłącza filtr.
+Większe okno opóźnia reakcję. Kalibracja, wykres i decyzja o ruchu korzystają
+z tego samego przefiltrowanego wyniku.
 Stój nieruchomo podczas kalibracji, poczekaj na `GOTOWY`, przejdź z 1–3 aktywnymi
 urządzeniami i poczekaj na wynik sesji. Zapis: `save 1` (numer z wyniku), podgląd:
 `groups`, koniec: `quit` lub `Ctrl+C`. Wzorce nie są nadpisywane automatycznie.

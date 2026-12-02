@@ -17,6 +17,8 @@ i adresy w jednym oknie oraz proponuje grupy maksymalnie trzech MAC.
 ESP-IDF 6.0 jest potrzebny do budowania i wgrywania firmware. Do uruchomienia
 Pythona z już zaprogramowanymi płytkami wystarczy środowisko `.venv`.
 
+![Neon Sensor Detection in Factory Hall](./Neon%20Sensor%20Detection%20in%20Factory%20Hall.png)
+
 ## Uruchomienie
 
 Po wgraniu obrazów podłącz matkę do USB komputera. Satelita i łapacz potrzebują

@@ -6,9 +6,11 @@ menu "Wi-Fi Sensing"
             bool "Mother (USB receiver)"
         config SENSING_ROLE_SATELLITE
             bool "Satellite"
+        config SENSING_ROLE_COLLECTOR
+            bool "Collector (MAC/RSSI, no CSI)"
     endchoice
     config SENSING_CHANNEL
-        int "Wi-Fi channel (same on both boards)"
+        int "Wi-Fi channel (same on all boards)"
         range 1 11
         default 6
     config SENSING_RATE_HZ

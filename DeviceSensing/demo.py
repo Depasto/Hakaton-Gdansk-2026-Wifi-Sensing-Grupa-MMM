@@ -14,7 +14,7 @@ import time
 
 from .anomaly_engine import compare_group
 from .configuration_engine import GroupStore
-from .metadata import normalize_mac
+from .metadata import Observation, normalize_mac
 from .scan_session import SessionEngine, SessionSettings
 
 
@@ -49,7 +49,16 @@ def load_config(path):
 
 
 class DemoRuntime(AbstractContextManager):
-    def __init__(self, path, satellite, output=print, input_stream=None, clock=time.monotonic):
+    def __init__(self, path, satellite, output=print, input_stream=None, clock=time.monotonic, source="wifi"):
+        if source not in ("wifi", "esp"):
+            raise ValueError("Nieznane źródło MAC/RSSI.")
+        self.source = source
+        self.collector_key = None
+        self.collector_sequence = None
+        self.collector_drops = None
+        self.collector_last = None
+        self.collector_timestamp = None
+        self.collector_clock_offset = None
         self.config_path = Path(path).resolve()
         self.config = load_config(path)
         self.satellite, self.output, self.clock = satellite, output, clock
@@ -120,6 +129,12 @@ class DemoRuntime(AbstractContextManager):
             self.output(f"Błąd komendy: {exc}")
 
     def __enter__(self):
+        if self.source == "esp":
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                self.handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
+            self.output(f"DEMO: łapacz ESP → matka → USB; satelita {self.satellite}.")
+            self.output("Czekam na raporty łapacza i kalibrację CSI. Komendy: save NUMER, discard NUMER, groups, quit.")
+            return self
         from .scanner import MetadataExtractor, WifiScanner, detect_interfaces, select_interface
         interfaces = detect_interfaces()
         interface = select_interface(interfaces, self.config["interface"])
@@ -179,6 +194,9 @@ class DemoRuntime(AbstractContextManager):
             except Empty:
                 break
             self.engine.observe(observation, received_at)
+        if self.source == "esp" and (self.collector_last is None or self.clock() - self.collector_last > 1):
+            self.engine.invalidate("Brak aktualnych raportów łapacza ESP.")
+            self.collector_last = None
         self.engine.tick()
         # Terminal commands do not block CSI reception or the scanner thread.
         if self.input.isatty() and select.select([self.input], [], [], 0)[0]:
@@ -193,6 +211,12 @@ class DemoRuntime(AbstractContextManager):
         if states != self.last_state:
             self.output("CSI: " + " / ".join(states))
             self.last_state = states
+        if self.source == "esp":
+            if self.collector_last is None:
+                return
+            if self.collector_key[:2] != frame.link_key[:2]:
+                self.engine.invalidate("CSI i łapacz pochodzą z różnych sesji matki.")
+                return
         self.engine.detection(frame.link_key, frame.timestamp_us, states)
 
     def status(self, frame):
@@ -214,3 +238,57 @@ class DemoRuntime(AbstractContextManager):
             if frame.frame_type == OFFLINE or (self.registration is not None and registration != self.registration):
                 self.engine.invalidate("Satelita offline lub zmieniła się jego rejestracja.")
             self.registration = registration
+
+    def collector_status(self, frame):
+        from host.wifi_sensing.protocol import COLLECT_OFFLINE
+        self.status(frame)  # Exclude this ESP MAC from candidate groups.
+        if self.source == "esp" and frame.frame_type == COLLECT_OFFLINE:
+            self.engine.invalidate("Łapacz ESP offline lub uruchomiony ponownie.")
+            self.collector_last = None
+
+    def collector_report(self, frame):
+        if self.source != "esp":
+            return
+        from host.wifi_sensing.protocol import collector_records
+        records = collector_records(frame)
+        now = self.clock()
+        boot = int.from_bytes(frame.csi_data[:4], "little")
+        dropped = int.from_bytes(frame.csi_data[4:8], "little")
+        key = frame.system_id, frame.session_id, boot
+        changed = key != self.collector_key
+        if not changed and self.collector_sequence is not None and frame.seq_id <= self.collector_sequence:
+            return  # Duplicate or reordered reports cannot prolong liveness.
+        gap = (not changed and self.collector_sequence is not None and
+               frame.seq_id != self.collector_sequence + 1)
+        lost = self.collector_drops is not None and dropped != self.collector_drops
+        paused = self.collector_last is None or now - self.collector_last > 1
+        if changed or gap or lost or paused:
+            self.engine.invalidate("Restart, przerwa lub utrata próbek łapacza; zbieram nowe okno.")
+        if changed:
+            self.collector_clock_offset = None
+            self.collector_timestamp = None
+            self.output("ŁAPACZ: odbieram MAC/RSSI przez USB matki.")
+        self.collector_key, self.collector_sequence, self.collector_drops = key, frame.seq_id, dropped
+        # Mother stamps reports with its monotonic clock. Minimum observed
+        # host-minus-mother offset exposes a growing serial backlog, without
+        # assuming that either board's boot clock equals the host's clock.
+        stamp = frame.timestamp_us / 1e6
+        offset = now - stamp
+        if self.collector_clock_offset is None:
+            self.collector_clock_offset = offset
+        self.collector_clock_offset = min(self.collector_clock_offset, offset)
+        delay = offset - self.collector_clock_offset
+        stale = self.collector_timestamp is not None and frame.timestamp_us <= self.collector_timestamp
+        self.collector_timestamp = frame.timestamp_us
+        if stale or delay > 0.5:
+            self.engine.invalidate("Opóźniony lub nieuporządkowany raport łapacza.")
+            self.collector_last = None
+            return
+        self.collector_last = now
+        # Samples from a damaged window must not seed the next one.
+        if gap or lost:
+            return
+        for record in sorted(records, key=lambda r: -r["age_ms"]):
+            measured_at = now - delay - record["age_ms"] / 1000
+            observation = Observation(record["mac"], record["rssi"], record["channel"], measured_at)
+            self.engine.observe(observation, measured_at)

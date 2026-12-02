@@ -1,16 +1,46 @@
 # DeviceSensing — demo ruch CSI → grupy MAC
 
-Demo współdziała z istniejącym programem `host/wifi_sensing`. ESP dostarcza CSI,
-Python rozpoznaje ruch, a karta w Monitor Mode zbiera nagłówki Wi-Fi. Zdarzenie
+Demo współdziała z istniejącym programem `host/wifi_sensing`. Matka i satelita
+dostarczają CSI, Python rozpoznaje ruch, a **trzecie ESP — łapacz** dostarcza MAC/RSSI
+przez matkę i jej USB. Dostępny jest też dotychczasowy skaner z kartą Wi-Fi. Zdarzenie
 ruchu uruchamia analizę okna RSSI, propozycję grupy do 3 MAC i porównanie z
 zatwierdzonymi wzorcami. Zapisywanie wymaga jawnego polecenia operatora.
 
 Zakres został rozszerzony za zgodą użytkownika o integrację z istniejącym
-programem ESP/CSI i automatyczne wykrywanie MAC w kontrolowanym teście. Firmware
-nie wymaga zmian na potrzeby tej integracji. Samodzielny skaner etapów 1–2
+programem ESP/CSI, rolę łapacza i automatyczne wykrywanie MAC w kontrolowanym teście.
+Łapacz wymaga nowego firmware matki oraz obrazu `COLLECTOR` na trzecim ESP.
+Dotychczasowe satelity v2 pozostają zgodne. Samodzielny skaner etapów 1–2
 również wykrywa MAC automatycznie; `authorized_macs` jest opcjonalnym filtrem.
 
-## Uruchomienie demo
+## Demo z trzecim ESP (bez karty Wi-Fi)
+
+**[Krótka instrukcja: budowanie, wgrywanie i uruchomienie](ESP-DEMO.md).**
+Po wgraniu obrazów i instalacji `host/requirements.txt`, z katalogu repozytorium:
+
+```bash
+.venv/bin/python -m host.wifi_sensing --port /dev/ttyUSB0 --satellite 2 \
+  --device-sensing DeviceSensing/demo_config.json --device-source esp --plot
+```
+
+`--plot` otwiera wspólne okno: wykres CSI, liczbowy wynik i próg obu kierunków,
+status **RUCH / BRAK RUCHU**, stan łapacza i tabela MAC/RSSI/kanał/próbki/wiek.
+Obserwacje są widoczne przez 10 s; po 1 s bez raportu pojawia się ostrzeżenie,
+a po 2 s bez CSI wykres nie pokazuje już aktualnego stanu ruchu. Tabela wyklucza
+znaną infrastrukturę, także satelity inne niż wskazany w `--satellite`.
+W pamięci widoku mieści się 256 adresów, na ekranie 10 najświeższych z licznikiem
+wszystkich. „Próbki” zlicza obserwacje od pojawienia się danego adresu w pamięci
+widoku. Wynik sesji i proponowana grupa pojawiają się pod wykresem; zapis nadal
+zatwierdza się komendą `save NUMER` w terminalu. Zmiana widoku wymaga tylko restartu
+Pythona, bez ponownego wgrywania ESP.
+
+Bez `sudo`, Scapy i Monitor Mode. Jeden port USB matki obsługuje CSI oraz raporty
+łapacza. Wszystkie ESP i AP urządzeń testowych muszą używać **tego samego kanału
+2,4 GHz** (domyślnie 6, obsługiwane 1–11). Łapacz nie przełącza kanałów.
+W tym trybie pola `interface`, `channels` i `channel_dwell_seconds` konfiguracji
+nie sterują sprzętem; kanał ustawia firmware. `infrastructure_macs`, analiza
+i zapis grup działają jak wcześniej. Znajomość MAC urządzeń testowych nie jest wymagana.
+
+## Uruchomienie demo z kartą Wi-Fi
 
 Polecenia wykonuj **z głównego katalogu repozytorium**. Wymagania: Linux,
 Python 3.10+, `iw`, `ip` (iproute2), karta obsługująca Monitor Mode, działający
@@ -144,7 +174,7 @@ są pomijane przez Git. Nie powstaje trwały rejestr urządzeń tła.
 ## Odbiór, synchronizacja i ograniczenia
 
 Jeden proces hosta czyta port USB, używa istniejącego parsera, parowania i
-`MultiDetector`. Wątek Wi-Fi przekazuje do niego metadane przez kolejkę. Analiza
+`MultiDetector`. W trybie karty wątek Wi-Fi przekazuje do niego metadane przez kolejkę. Analiza
 używa monotonicznego czasu odbioru na komputerze, więc nie porównuje bezpośrednio
 zegarów ESP z zegarem systemowym. Opóźnienia USB i systemu nadal wpływają na
 położenie okna. `--input` z demem jest odrzucane: przyspieszony replay samego CSI
@@ -155,6 +185,23 @@ przepełnienie bufora unieważniają aktywne okno. Wznowienie wymaga ponownej ci
 Awaria wątku Wi-Fi kończy program z błędem i uruchamia sprzątanie. Niepełna sesja
 przy zakończeniu pracy nie jest zapisywana.
 
+W trybie ESP matka odpytuje łapacz do 5 razy/s, po zakończeniu bieżącej wymiany
+CSI. Raport zawiera do 12 próbek; łapacz zachowuje najwyżej jedną próbkę na MAC
+co 200 ms, kolejkę 64 próbek i pamięć ostatnich 64 nadawców. Przeciążenie jest
+sygnalizowane licznikiem strat. Po 1 s bez aktualnego raportu Python unieważnia
+sesję; matka usuwa nieodpowiadającego łapacza po 5 s. Zmiana sesji/nonce, luka
+numeracji lub wzrost licznika strat również unieważniają okno. Puste raporty
+potwierdzają łączność, ale nie obecność ani nieobecność urządzeń.
+
+Wiek próbki (maks. 2 s) jest odejmowany od czasu raportu. Znacznik matki pozwala
+wykrywać narastający zaległy odbiór USB (>0,5 s względem najmniejszego dotychczas
+opóźnienia). Opóźnienia początkowego nie da się ustalić bez synchronizacji;
+czasy nadal są przybliżone, z dodatkowym opóźnieniem radiowym ograniczonym timeoutem
+odpytywania. Łapacz odczytuje tylko nagłówki i metadane sterownika, nie zapisuje
+ani nie przesyła treści komunikacji. Jego raporty ESP-NOW są aktywną transmisją
+między płytkami i mogą wpływać na CSI — trzeba sprawdzić to na stanowisku.
+
+Poniższe szczegóły gniazda i przełączania interfejsu dotyczą **trybu karty Wi-Fi**.
 Nasłuch jest pasywny. Z gniazda kopiowane są wyłącznie RadioTap i pierwsze 24 bajty
 nagłówka MAC; reszta datagramu zostaje odrzucona. Bez treści komunikacji, SSID,
 PCAP i nadawania ramek przez skaner. MAC pochodzi z adresu nadajnika `addr2`,
@@ -194,8 +241,9 @@ Testy nie wymagają roota, ESP ani rzeczywistego nasłuchu. Sam import Scapy mo�
 wymagać uruchomienia poza sandboxem blokującym odczyt netlink. Sprawdzono na
 Pythonie 3.12.13 / Scapy 2.8.0. Testy hosta obejmują także natywny kod protokołu.
 
-Wynik końcowy: **69/69 testów DeviceSensing i integracji oraz 30/30 testów
-dotychczasowego hosta i protokołu — wszystkie zaliczone.**
+Wynik po dodaniu łapacza ESP: **78/78 testów DeviceSensing i integracji oraz
+39/39 testów hosta i protokołu — wszystkie zaliczone.** Obrazy matki, satelity
+i łapacza zbudowano w ESP-IDF 6.0 dla `esp32`.
 
 | Zakres | Testy i wynik |
 |---|---|
@@ -205,7 +253,10 @@ dotychczasowego hosta i protokołu — wszystkie zaliczone.**
 | Konfiguracje: jawny zapis, duplikaty, uszkodzony plik | 3 testy |
 | Alarmy: wszystkie statusy i niejednoznaczne wzorce | 2 testy |
 | Integracja: rzeczywisty parser CSI i detektor, host CLI, USB, zapis, wyłączanie | 10 testów |
+| Integracja łapacza: binarny raport → grupa, straty, restart, timeout, USB, brak Scapy | 9 testów |
 | Dotychczasowy host, protokół C/Python, replay i wykresy | 30 testów |
+| Łapacz C/Python: filtrowanie nagłówków, limity, zgodność bajtów, uszkodzone raporty | 4 testy |
+| Wspólne okno: stan ruchu, tabela MAC, brak raportów, TTL, wykluczenia, routing CLI | 5 testów |
 
 Test integracyjny używa binarnych ramek CSI i rzeczywistego `MultiDetector`;
 syntetyczne są dane CSI oraz metadane Wi-Fi, bez transmisji radiowej. Sprawdza
@@ -219,16 +270,32 @@ ruchu (ponowne uzbrojenie po ciszy), brak CSI udający gotowość (timeout), pr�
 niejednoznaczny), rozpoznanie ESP po wcześniejszej propozycji (anulowanie takiej
 propozycji), awaria skanera w wątku (błąd dochodzi do hosta).
 
-**Nie wykonano jeszcze pełnego testu radiowego ESP + AR9271.** W środowisku
-wykonawczym nie były widoczne standardowe porty `/dev/ttyUSB0`, `/dev/ttyUSB1`
-ani `/dev/ttyACM0`. Poprawne przełączanie trybu, odbiór RSSI, dobór progów oraz
-powtarzalność grupowania trzeba sprawdzić na fizycznym stanowisku. Wyników
-syntetycznych nie traktujemy jako potwierdzenia skuteczności radiowej.
+**Obrazy matki, satelity i łapacza wgrano 2 grudnia 2026 r.; każdy zapis przeszedł
+weryfikację sumy kontrolnej.** Nie wykonano jeszcze pełnego testu radiowego zestawu.
+Odbiór RSSI, wpływ raportowania na CSI, dobór progów,
+ponowne dołączanie po wyłączeniu płytki i powtarzalność grupowania trzeba
+sprawdzić na fizycznym stanowisku. Testy syntetyczne i kompilacja nie potwierdzają
+jeszcze skuteczności radiowej. Dotychczasowy wariant AR9271 również nie został
+zweryfikowany w pełnym teście przejścia.
 
 ## Checklista
 
 Zaznaczenie oznacza implementację z testami automatycznymi; fizyczna walidacja
 jest oddzielnym punktem. Sesje zostały dostosowane do zaakceptowanego triggera CSI.
+
+### Rozszerzenie — łapacz ESP
+
+- [x] Osobna rola `COLLECTOR`, ID 255, poza kolejką satelitów CSI.
+- [x] Pasywne odczytywanie MAC/RSSI, filtr AP/Action/WDS/retransmisji, brak treści.
+- [x] Raporty ESP-NOW na żądanie matki i przekazanie przez istniejący port USB.
+- [x] Wspólny kanał, ograniczenie liczby próbek, licznik strat i heartbeat.
+- [x] Wykluczanie własnego MAC, matki i zarejestrowanych satelitów z grup.
+- [x] `--device-source esp`, bez importowania Scapy i sterowania kartą.
+- [x] Wspólne okno `--plot`: ruch CSI, parametry, stan łapacza, MAC/RSSI i wynik sesji.
+- [x] Testy C/Python, scenariusz ruch → grupa → zatwierdzenie, trzy kompilacje.
+- [x] Wgranie obrazów na matkę, satelitę i łapacz oraz weryfikacja zapisu.
+- [ ] Fizyczne demo z 1–3 aktywnymi urządzeniami.
+- [ ] Pomiar wpływu łapacza na CSI i test powrotu po odłączeniu zasilania.
 
 ### Etap 1 — Wi-Fi Scanner
 

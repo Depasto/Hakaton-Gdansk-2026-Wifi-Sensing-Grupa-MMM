@@ -7,6 +7,9 @@ import struct
 MAGIC = 0x5343
 VERSION = 2
 REQUEST, CSI, HELLO, REGISTER, ACK, ONLINE, OFFLINE, FULL = range(1, 9)
+COLLECT_POLL, COLLECT_REPORT, COLLECT_ONLINE, COLLECT_OFFLINE = range(9, 13)
+COLLECTOR_ID = 255
+COLLECTOR_STATUS = {COLLECT_ONLINE: "collector_online", COLLECT_OFFLINE: "collector_offline"}
 DEFAULT_SYSTEM = 0x4D4D4D01
 MAX_CSI = 128
 LEGACY_HEADER = struct.Struct("<HBBHIBBQbBBH")
@@ -65,6 +68,12 @@ class Frame:
         kind, rx, tx = self.frame_type, self.rx_id, self.tx_id
         if kind == HELLO:
             valid = rx == 1 and tx == 0 and self.session_id == 0 and n == 1
+        elif kind == COLLECT_POLL:
+            valid = rx == COLLECTOR_ID and tx == 1 and n == 4
+        elif kind == COLLECT_REPORT:
+            valid = rx == 1 and tx == COLLECTOR_ID and n >= 8 and (n - 8) % 10 == 0
+        elif kind in COLLECTOR_STATUS:
+            valid = rx == 0 and tx == COLLECTOR_ID and n == 6
         elif kind == REQUEST:
             valid = satellite_id(rx) and tx == 1 and n == 0
         elif kind == REGISTER:
@@ -83,8 +92,12 @@ class Frame:
 
     def validate(self) -> None:
         self.validate_header(len(self.csi_data))
-        if self.frame_type == HELLO and self.csi_data != bytes([2]):
-            raise ValueError("HELLO must identify the satellite role")
+        if self.frame_type == HELLO and self.csi_data not in (bytes([2]), bytes([3])):
+            raise ValueError("Unknown HELLO role")
+        if self.frame_type in (COLLECT_POLL, COLLECT_REPORT) and not int.from_bytes(self.csi_data[:4], "little"):
+            raise ValueError("Missing collector boot nonce")
+        if self.frame_type == COLLECT_REPORT:
+            collector_records(self)
         if self.frame_type == REGISTER and not 1000 <= int.from_bytes(self.csi_data, "little") <= 120000:
             raise ValueError("Invalid registration lease")
 
@@ -210,3 +223,15 @@ class PairAssembler:
             self.pending.popitem(last=False)
             self.incomplete += 1
         return None
+
+
+def collector_records(frame: Frame) -> list[dict]:
+    """Decode metadata only; ages are measured at report creation (max 2 s)."""
+    if frame.frame_type != COLLECT_REPORT or len(frame.csi_data) < 8 or (len(frame.csi_data) - 8) % 10:
+        raise ValueError("Invalid collector report")
+    records = []
+    for mac, rssi, channel, age in struct.iter_unpack("<6sbBH", frame.csi_data[8:]):
+        if not any(mac) or mac[0] & 1 or not -127 <= rssi < 0 or channel != frame.channel or age > 2000:
+            raise ValueError("Invalid collector observation")
+        records.append(dict(mac=mac.hex(":"), rssi=rssi, channel=channel, age_ms=age))
+    return records

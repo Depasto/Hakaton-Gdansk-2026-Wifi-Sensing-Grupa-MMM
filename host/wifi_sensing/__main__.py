@@ -3,7 +3,7 @@ from contextlib import ExitStack
 import csv
 import json
 import sys
-from .protocol import PairAssembler, StreamParser, CSI, FULL, STATUS_NAMES
+from .protocol import PairAssembler, StreamParser, CSI, FULL, STATUS_NAMES, COLLECT_REPORT, COLLECTOR_STATUS, collector_records
 
 
 def main() -> None:
@@ -14,13 +14,15 @@ def main() -> None:
     parser.add_argument("--baud", type=int, default=921600)
     parser.add_argument("--bin", help="Zapis surowego strumienia (łącznie z błędnymi bajtami)")
     parser.add_argument("--csv", help="Zapis poprawnych ramek CSI")
-    parser.add_argument("--plot", action="store_true", help="Wykres wyniku i progu obu kierunków")
+    parser.add_argument("--plot", action="store_true", help="Wspólne okno: ruch CSI, progi i tabela MAC/RSSI łapacza")
     parser.add_argument("--window", type=int, default=20)
     parser.add_argument("--calibration", type=int, default=100, help="Liczba okien kalibracji")
     parser.add_argument("--multiplier", type=float, default=6.0)
     parser.add_argument("--pairs", type=int, help="Zakończ po podanej liczbie pełnych par")
     parser.add_argument("--satellite", type=int, help="Odbieraj/analizuj tylko wskazane ID satelity")
     parser.add_argument("--device-sensing", metavar="CONFIG", help="Demo: ruch CSI → grupy MAC; konfiguracja DeviceSensing/demo_config.json")
+    parser.add_argument("--device-source", choices=("wifi", "esp"), default="wifi",
+                        help="Źródło MAC/RSSI w demo: karta Wi-Fi albo łapacz ESP przez matkę")
     args = parser.parse_args()
     if args.baud <= 0 or (args.pairs is not None and args.pairs <= 0):
         parser.error("--baud i --pairs muszą być dodatnie")
@@ -39,7 +41,7 @@ def main() -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         from DeviceSensing.demo import DemoRuntime
         try:
-            demo = DemoRuntime(args.device_sensing, args.satellite, output=lambda text: print(text, flush=True))
+            demo = DemoRuntime(args.device_sensing, args.satellite, output=lambda text: print(text, flush=True), source=args.device_source)
             if demo.config_path in paths or demo.store.path.resolve() in paths:
                 parser.error("Eksport CSI nie może nadpisać konfiguracji demo ani zapisanych grup.")
         except (ValueError, OSError) as exc:
@@ -54,7 +56,13 @@ def main() -> None:
     plot = None
     if args.plot:
         from .plot import LivePlot
-        plot = LivePlot()
+        plot = LivePlot(collector=args.device_source == "esp",
+                        infrastructure=demo.config["infrastructure_macs"] if demo is not None else ())
+        if demo is not None:
+            def demo_output(text):
+                print(text, flush=True)
+                plot.message(text)
+            demo.output = demo_output
     print("Kalibracja każdego satelity wymaga braku ruchu. Przy 20 wymianach/s łącznie: około 6 s × liczba satelitów.", file=sys.stderr)
     try:
         with ExitStack() as stack:
@@ -80,8 +88,10 @@ def main() -> None:
                     demo.tick()
                     if demo.stop.is_set():
                         break
-                if plot and not plot.is_open():
-                    break
+                if plot:
+                    plot.idle()
+                    if not plot.is_open():
+                        break
                 chunk = handle.read(min(max(handle.in_waiting, 1), 4096) if args.port else 4096)
                 if not chunk:
                     if not args.port:
@@ -92,14 +102,32 @@ def main() -> None:
                 if binary:
                     binary.write(chunk)
                 for frame in stream.feed(chunk):
+                    # Exclude every registered ESP even when its CSI is filtered out.
+                    if plot and frame.frame_type in (STATUS_NAMES.keys() | COLLECTOR_STATUS.keys()):
+                        plot.status(frame)
+                    # Collector traffic must bypass the satellite ID filter.
+                    if frame.frame_type == COLLECT_REPORT:
+                        if plot:
+                            plot.collector_report(frame)
+                        if demo is not None:
+                            demo.collector_report(frame)
+                        else:
+                            print(json.dumps({"event": "collector_report", "seq_id": frame.seq_id,
+                                              "dropped": int.from_bytes(frame.csi_data[4:8], "little"),
+                                              "devices": collector_records(frame)}), flush=True)
+                        continue
+                    if frame.frame_type in COLLECTOR_STATUS:
+                        if demo is not None:
+                            demo.collector_status(frame)
+                        print(json.dumps({"event": COLLECTOR_STATUS[frame.frame_type],
+                                          "mac": frame.csi_data.hex(":"), "session_id": frame.session_id}), flush=True)
+                        continue
                     if demo is not None and frame.frame_type in STATUS_NAMES:
                         demo.status(frame)
                     if args.satellite is not None and frame.satellite_id != args.satellite and frame.frame_type != FULL:
                         continue
                     if frame.frame_type in STATUS_NAMES:
                         detectors.status(frame)
-                        if plot:
-                            plot.status(frame)
                         print(json.dumps({"event": STATUS_NAMES[frame.frame_type], "satellite_id": frame.tx_id,
                                           "mac": frame.csi_data.hex(":"), "system_id": frame.system_id,
                                           "session_id": frame.session_id, "registration_nonce": frame.seq_id}), flush=True)

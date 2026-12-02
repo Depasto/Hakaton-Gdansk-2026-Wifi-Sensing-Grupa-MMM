@@ -17,12 +17,29 @@
 #include "nvs_flash.h"
 #include "matcher.h"
 #include "network.h"
+#include "collector.h"
 
 #ifdef CONFIG_SENSING_ROLE_MOTHER
 #define IS_MOTHER 1
 #else
 #define IS_MOTHER 0
 #endif
+
+#ifdef CONFIG_SENSING_ROLE_COLLECTOR
+#define IS_COLLECTOR 1
+#else
+#define IS_COLLECTOR 0
+#endif
+
+/* One collector, outside the persistent satellite registry and CSI scheduler. */
+static struct {
+    uint8_t mac[6];
+    bool used, online, awaiting;
+    uint32_t nonce, poll_seq;
+    uint64_t seen_us, deadline, next_poll;
+} collector;
+static QueueHandle_t samples;
+static atomic_uint sample_drops;
 
 static const uint8_t broadcast[6] = {255, 255, 255, 255, 255, 255};
 typedef struct { unsigned count; sensing_frame_t frames[2]; } usb_message_t;
@@ -91,6 +108,31 @@ static void got_csi(void *ctx, wifi_csi_info_t *info)
     if (xQueueSend(events, &event, 0) != pdTRUE) atomic_fetch_add(&stats.queue_drops, 1);
 }
 
+static void sniffed(void *buffer, wifi_promiscuous_pkt_type_t type)
+{
+    if (!buffer || (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA)) return;
+    const wifi_promiscuous_pkt_t *packet = buffer;
+    if (packet->rx_ctrl.rx_state || packet->rx_ctrl.channel != CONFIG_SENSING_CHANNEL) return;
+    sensing_observation_t sample;
+    uint64_t now = esp_timer_get_time();
+    if (!sensing_observation(packet->payload, packet->rx_ctrl.sig_len, own_mac,
+                             packet->rx_ctrl.rssi, packet->rx_ctrl.channel, now, &sample)) return;
+    /* Callback-local bounded cache: at most one observation/MAC per 200 ms.
+     * Wi-Fi invokes this callback serially. Only metadata enter the queue. */
+    static sensing_observation_t recent[64];
+    unsigned oldest = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        if (!memcmp(recent[i].mac, sample.mac, 6)) {
+            if (now - recent[i].captured_us < 200000) return;
+            oldest = i;
+            break;
+        }
+        if (recent[i].captured_us < recent[oldest].captured_us) oldest = i;
+    }
+    recent[oldest] = sample;
+    if (xQueueSend(samples, &sample, 0) != pdTRUE) atomic_fetch_add(&sample_drops, 1);
+}
+
 static void sent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
     (void)info;
@@ -129,7 +171,7 @@ static bool send_frame(const uint8_t mac[6], const sensing_frame_t *frame)
 static void publish_status(uint8_t type, uint8_t id, const uint8_t mac[6], uint64_t now)
 {
     usb_message_t message = {.count = 1};
-    message.frames[0] = frame_of(type, 0, id, id >= 2 ? registry.peers[id - 2].nonce : 0);
+    message.frames[0] = frame_of(type, 0, id, id == SENSING_COLLECTOR ? collector.nonce : (id >= 2 ? registry.peers[id - 2].nonce : 0));
     message.frames[0].timestamp_us = now;
     message.frames[0].csi_len = 6;
     memcpy(message.frames[0].csi, mac, 6);
@@ -164,6 +206,32 @@ static bool save_registry(void)
 static void mother_control(const sensing_frame_t *f, const uint8_t mac[6], uint64_t now)
 {
     if (f->type == SENSING_HELLO) {
+        if (f->csi[0] == SENSING_ROLE_COLLECTOR) {
+            if (collector.used && memcmp(mac, collector.mac, 6)) return;
+            if (!f->seq) return;
+            /* A board may have previously run satellite firmware. Retain its
+             * stable NVS ID, but never schedule it for CSI in collector role. */
+            int previous = sensing_registry_find(&registry, mac);
+            if (previous >= 0) {
+                sensing_peer_t *peer = &registry.peers[previous];
+                if (peer->online || peer->pending)
+                    publish_status(SENSING_OFFLINE, previous + 2, mac, now);
+                peer->online = peer->pending = false;
+                if (active_slot == previous) active_slot = -1;
+            }
+            if (!collector.used || collector.nonce != f->seq) {
+                if (collector.online) publish_status(SENSING_COLLECT_OFFLINE, SENSING_COLLECTOR, collector.mac, now);
+                collector.online = collector.awaiting = false;
+                collector.nonce = f->seq;
+                collector.next_poll = now;
+                collector.poll_seq = 0;
+            }
+            collector.used = true;
+            collector.seen_us = now;
+            memcpy(collector.mac, mac, 6);
+            return;
+        }
+        if (collector.used && !memcmp(collector.mac, mac, 6)) return;
         bool created;
         int slot = sensing_registry_offer(&registry, mac, f->seq, now, &created);
         if (slot < 0) {
@@ -192,6 +260,9 @@ static void mother_schedule(uint64_t now)
             sensing_peer_t *p = &registry.peers[i];
             if (p->used) publish_status(p->online ? SENSING_ONLINE : SENSING_OFFLINE, i + 2, p->mac, now);
         }
+        if (collector.used)
+            publish_status(collector.online ? SENSING_COLLECT_ONLINE : SENSING_COLLECT_OFFLINE,
+                           SENSING_COLLECTOR, collector.mac, now);
         next_snapshot = now + 5000000;
     }
     if (active_slot >= 0 && now >= deadline) {
@@ -200,7 +271,26 @@ static void mother_schedule(uint64_t now)
             publish_status(SENSING_OFFLINE, active_slot + 2, registry.peers[active_slot].mac, now);
         active_slot = -1;
     }
-    if (active_slot >= 0 || !uxSemaphoreGetCount(tx_available)) return;
+    if (collector.used && now - collector.seen_us >= 5000000) {
+        publish_status(SENSING_COLLECT_OFFLINE, SENSING_COLLECTOR, collector.mac, now);
+        esp_now_del_peer(collector.mac);
+        memset(&collector, 0, sizeof(collector));
+    }
+    if (collector.awaiting && now >= collector.deadline) collector.awaiting = false;
+    if (active_slot >= 0 || collector.awaiting || !uxSemaphoreGetCount(tx_available)) return;
+    /* Five polls/s, only after the current CSI exchange has finished. */
+    if (collector.used && now >= collector.next_poll) {
+        collector.next_poll = now + 200000;
+        sensing_frame_t poll = frame_of(SENSING_COLLECT_POLL, SENSING_COLLECTOR, 1, collector.poll_seq + 1);
+        poll.csi_len = 4;
+        sensing_set_u32((uint8_t *)poll.csi, collector.nonce);
+        if (ensure_peer(collector.mac) && send_frame(collector.mac, &poll)) {
+            collector.poll_seq = poll.seq;
+            collector.awaiting = true;
+            collector.deadline = now + timeout;
+            return;
+        }
+    }
     for (unsigned count = 0; count < registry.capacity; ++count) {
         unsigned slot = register_cursor;
         register_cursor = (register_cursor + 1) % registry.capacity;
@@ -235,6 +325,7 @@ static void satellite_schedule(uint64_t now)
         satellite = (sensing_satellite_t){.nonce = nonce(), .system = CONFIG_SENSING_SYSTEM_ID};
         memset(&matcher, 0, sizeof(matcher));
         ack_pending = have_last = false;
+        if (IS_COLLECTOR) xQueueReset(samples);
         next_hello = now + esp_random() % 500000;
     }
     if (ack_pending && now >= next_ack) {
@@ -246,10 +337,53 @@ static void satellite_schedule(uint64_t now)
         sensing_frame_t hello = frame_of(SENSING_HELLO, 1, 0, satellite.nonce);
         hello.session_id = 0;
         hello.csi_len = 1;
-        hello.csi[0] = SENSING_ROLE_SATELLITE;
+        hello.csi[0] = IS_COLLECTOR ? SENSING_ROLE_COLLECTOR : SENSING_ROLE_SATELLITE;
         send_frame(broadcast, &hello);
         next_hello = now + 750000 + esp_random() % 500000;
     }
+}
+
+static void collector_poll(const sensing_frame_t *poll, const uint8_t mac[6], uint64_t now)
+{
+    if (poll->type != SENSING_COLLECT_POLL ||
+        sensing_get_u32((const uint8_t *)poll->csi) != satellite.nonce) return;
+    if (satellite.id && (memcmp(mac, satellite.mother_mac, 6) || poll->session_id != satellite.session)) return;
+    if (have_last && poll->seq <= last_seq) return;
+    if (!ensure_peer(mac)) return;
+    memcpy(satellite.mother_mac, mac, 6);
+    satellite.id = SENSING_COLLECTOR;
+    satellite.session = poll->session_id;
+    satellite.expires_us = now + 5000000;
+    sensing_frame_t report = frame_of(SENSING_COLLECT_REPORT, 1, SENSING_COLLECTOR, poll->seq);
+    report.timestamp_us = now;
+    report.csi_len = 8;
+    sensing_set_u32((uint8_t *)report.csi, satellite.nonce);
+    sensing_observation_t sample;
+    while (report.csi_len + 10u <= SENSING_MAX_CSI && xQueueReceive(samples, &sample, 0) == pdTRUE) {
+        if (!memcmp(sample.mac, mac, 6)) continue;
+        if (!sensing_report_append(&report, &sample, now)) atomic_fetch_add(&sample_drops, 1);
+    }
+    sensing_set_u32((uint8_t *)report.csi + 4, atomic_load(&sample_drops));
+    if (!send_frame(mac, &report)) atomic_fetch_add(&sample_drops, (report.csi_len - 8) / 10);
+    last_seq = poll->seq;
+    have_last = true;
+}
+
+static void collector_report(const sensing_frame_t *report, const uint8_t mac[6], uint64_t now)
+{
+    if (!collector.used || !collector.awaiting || now >= collector.deadline ||
+        memcmp(mac, collector.mac, 6) || report->session_id != mother_session ||
+        report->seq != collector.poll_seq ||
+        sensing_get_u32((const uint8_t *)report->csi) != collector.nonce) return;
+    collector.awaiting = false;
+    collector.seen_us = now;
+    if (!collector.online) publish_status(SENSING_COLLECT_ONLINE, SENSING_COLLECTOR, mac, now);
+    collector.online = true;
+    usb_message_t message = {.count = 1, .frames = {*report}};
+    /* Timestamp in mother's clock, shared with CSI. Sample ages refer to the
+     * collector's report creation; radio delay is bounded by the poll timeout. */
+    message.frames[0].timestamp_us = now;
+    if (xQueueSend(usb_messages, &message, 0) != pdTRUE) ++stats.usb_drops;
 }
 
 static bool expected_response(const sensing_frame_t *f, const uint8_t mac[6], uint64_t now)
@@ -268,6 +402,14 @@ static void process_event(const sensing_event_t *event, uint64_t now)
         if (!sensing_decode(event->packet, event->packet_len, &remote) ||
             remote.system_id != CONFIG_SENSING_SYSTEM_ID || remote.channel != CONFIG_SENSING_CHANNEL) {
             ++stats.invalid_packets;
+            return;
+        }
+        if (IS_COLLECTOR) {
+            collector_poll(&remote, event->source_mac, now);
+            return;
+        }
+        if (IS_MOTHER && remote.type == SENSING_COLLECT_REPORT) {
+            collector_report(&remote, event->source_mac, now);
             return;
         }
         if (IS_MOTHER && (remote.type == SENSING_HELLO || remote.type == SENSING_ACK)) {
@@ -357,6 +499,10 @@ void app_main(void)
             sensing_registry_import(&registry, CONFIG_SENSING_SYSTEM_ID, blob, size);
     }
     events = xQueueCreate(32, sizeof(sensing_event_t));
+    if (IS_COLLECTOR) {
+        samples = xQueueCreate(64, sizeof(sensing_observation_t));
+        ESP_ERROR_CHECK(samples ? ESP_OK : ESP_ERR_NO_MEM);
+    }
     tx_available = xSemaphoreCreateBinary();
     ESP_ERROR_CHECK(events && tx_available ? ESP_OK : ESP_ERR_NO_MEM);
     xSemaphoreGive(tx_available);
@@ -389,12 +535,17 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_now_register_recv_cb(received));
     ESP_ERROR_CHECK(esp_now_register_send_cb(sent));
     wifi_csi_config_t csi = {.lltf_en = true};
-    ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi));
-    ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(got_csi, NULL));
-    wifi_promiscuous_filter_t filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
+    if (!IS_COLLECTOR) {
+        ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi));
+        ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(got_csi, NULL));
+    } else {
+        ESP_ERROR_CHECK(esp_wifi_set_promiscuous_rx_cb(sniffed));
+    }
+    wifi_promiscuous_filter_t filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
+        (IS_COLLECTOR ? WIFI_PROMIS_FILTER_MASK_DATA : 0)};
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous_filter(&filter));
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
-    ESP_ERROR_CHECK(esp_wifi_set_csi(true));
+    if (!IS_COLLECTOR) ESP_ERROR_CHECK(esp_wifi_set_csi(true));
     mother_session = nonce();
     seq = nonce();
     satellite = (sensing_satellite_t){.nonce = nonce(), .system = CONFIG_SENSING_SYSTEM_ID};

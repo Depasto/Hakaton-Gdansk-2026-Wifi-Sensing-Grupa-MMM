@@ -9,13 +9,17 @@ pozyskiwanych przez matkę ESP32 i automatycznie dołączające satelity.
 
 Projekt realizowany podczas hackathonu Wi-Fi Sensing.
 
+**Demo bez karty Wi-Fi:** matka + satelita CSI + trzecie ESP jako łapacz MAC/RSSI.
+[Budowanie, wgrywanie i uruchomienie](DeviceSensing/ESP-DEMO.md).
+
 ## Architektura
 
 ```mermaid
 flowchart TD
     A[ESP32 Matka — ID 1] <-->|ESP-NOW| B[ESP32 Satelita — ID 2]
     A <-->|ESP-NOW| C[ESP32 Satelita — ID 3 i kolejne]
-    A -->|USB UART binarnie - oba kierunki CSI| D[Parsowanie danych - Python]
+    L[ESP32 Łapacz — ID 255] -->|ESP-NOW: MAC i RSSI| A
+    A -->|USB UART: CSI oraz MAC/RSSI| D[Parsowanie danych - Python]
     D --> E[Przetwarzanie sygnału]
     E --> F[Detekcja ruchu]
     F --> G[Wizualizacja wyników]

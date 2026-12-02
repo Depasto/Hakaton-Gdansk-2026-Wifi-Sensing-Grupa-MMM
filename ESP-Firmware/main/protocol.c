@@ -34,10 +34,28 @@ static bool valid(const sensing_frame_t *f)
     if (!f->system_id || f->csi_len > SENSING_MAX_CSI) return false;
     if (f->type == SENSING_HELLO)
         return f->rx_id == 1 && f->tx_id == 0 && f->session_id == 0 &&
-               !f->first_word_invalid && f->csi_len == 1 && f->csi[0] == SENSING_ROLE_SATELLITE;
+               !f->first_word_invalid && f->csi_len == 1 &&
+               (f->csi[0] == SENSING_ROLE_SATELLITE || f->csi[0] == SENSING_ROLE_COLLECTOR);
     if (!f->session_id) return false;
     if (f->type != SENSING_CSI && f->first_word_invalid) return false;
     switch (f->type) {
+    case SENSING_COLLECT_POLL:
+        return f->rx_id == SENSING_COLLECTOR && f->tx_id == 1 && f->csi_len == 4 &&
+               sensing_get_u32((const uint8_t *)f->csi) != 0;
+    case SENSING_COLLECT_REPORT:
+        if (f->rx_id != 1 || f->tx_id != SENSING_COLLECTOR || f->csi_len < 8 ||
+            (f->csi_len - 8) % 10 || !sensing_get_u32((const uint8_t *)f->csi)) return false;
+        for (unsigned i = 8; i < f->csi_len; i += 10) {
+            const uint8_t *p = (const uint8_t *)f->csi + i;
+            unsigned nonzero = 0;
+            for (unsigned j = 0; j < 6; ++j) nonzero |= p[j];
+            if (!nonzero || (p[0] & 1) || (int8_t)p[6] >= 0 || (int8_t)p[6] < -127 ||
+                p[7] != f->channel || get_le(p + 8, 2) > 2000) return false;
+        }
+        return true;
+    case SENSING_COLLECT_ONLINE:
+    case SENSING_COLLECT_OFFLINE:
+        return f->rx_id == 0 && f->tx_id == SENSING_COLLECTOR && f->csi_len == 6;
     case SENSING_REQUEST:
         return sensing_satellite_id(f->rx_id) && f->tx_id == 1 && f->csi_len == 0;
     case SENSING_REGISTER:

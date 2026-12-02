@@ -4,6 +4,13 @@ Jedna matka i automatycznie dołączające satelity ESP32-WROOM-32 / MOD-08893.
 Target: `esp32`, środowisko: **ESP-IDF 6.0.0**. Wszystkie satelity używają tego
 samego obrazu firmware i swoich fabrycznych MAC. Matka przydziela im stałe ID.
 
+## Trzecie ESP jako łapacz MAC/RSSI
+
+Dostępna jest rola **Collector**: nasłuch nagłówków na wspólnym kanale, raporty
+ESP-NOW do matki i przekazywanie przez jej USB do Pythona. Łapacz ma ID 255,
+nie jest satelitą CSI. Wymaga aktualizacji matki; satelity z protokołem v2 mogą
+zachować dotychczasowy firmware. [Instrukcja demo](../DeviceSensing/ESP-DEMO.md).
+
 ## Jak to działa
 
 ```mermaid
@@ -28,7 +35,7 @@ sequenceDiagram
 
 Satelita rozgłasza `HELLO` co 750–1250 ms do otrzymania rejestracji. Pierwsze
 zgłoszenie ma losowe opóźnienie do 500 ms. Matka sprawdza magic, wersję, CRC,
-identyfikator systemu, kanał i rolę `SATELLITE`. Adres nadawcy bierze z metadanych
+identyfikator systemu, kanał i rolę `SATELLITE` lub `COLLECTOR`. Adres nadawcy bierze z metadanych
 ESP-NOW. Zwykła płytka ESP bez zgodnego firmware nie zostanie zarejestrowana.
 
 Matka rezerwuje ID, zapisuje mapowanie MAC → ID w NVS i wysyła `REGISTER`.
@@ -201,7 +208,7 @@ poniżej limitu 250 bajtów ESP-NOW v1. W kodzie pole payloadu nadal nazywa się
 | 3 | frame_type | uint8, tabela typów poniżej |
 | 4 | frame_len | uint16 `35 + payload_len` |
 | 6 | seq_id | uint32, numer wymiany lub nonce rejestracji |
-| 10 | rx_id | uint8, matka=1, satelity=2..254, host/nieprzydzielone=0 |
+| 10 | rx_id | uint8, matka=1, satelity=2..254, łapacz=255, host/nieprzydzielone=0 |
 | 11 | tx_id | uint8, identyfikator nadajnika pomiaru / źródła statusu |
 | 12 | timestamp_us | uint64, lokalny czas callbacka CSI / statusu |
 | 20 | rssi | int8, dBm (dla CSI) |
@@ -217,12 +224,33 @@ poniżej limitu 250 bajtów ESP-NOW v1. W kodzie pole payloadu nadal nazywa się
 |---|---|---|---|
 | 1 | REQUEST | sat / 1 | pusty; seq wymiany |
 | 2 | CSI / RESPONSE | sat / 1 albo 1 / sat | parzyste 4–128 bajtów CSI; seq wymiany |
-| 3 | HELLO | 1 / 0 | jeden bajt roli `2` (SATELLITE); seq=losowy nonce satelity |
+| 3 | HELLO | 1 / 0 | jeden bajt roli `2` (SATELLITE) lub `3` (COLLECTOR); seq=losowy nonce urządzenia |
 | 4 | REGISTER | sat / 1 | uint32 czasu ważności połączenia w ms (1000–120000); seq=echo nonce |
 | 5 | ACK | 1 / sat | pusty; seq=echo nonce, sesja z REGISTER |
 | 6 | ONLINE (USB) | 0 / sat | 6 bajtów fabrycznego MAC; seq=nonce rejestracji |
 | 7 | OFFLINE (USB) | 0 / sat | 6 bajtów MAC; seq=ostatni nonce, 0 po odtworzeniu NVS |
 | 8 | FULL (USB) | 0 / 0 | 6 bajtów MAC odrzuconego zgłoszenia; seq=0 |
+| 9 | COLLECT_POLL | 255 / 1 | uint32 nonce łapacza; seq=kolejny numer odpytywania |
+| 10 | COLLECT_REPORT | 1 / 255 | nonce uint32, licznik strat uint32, 0–12 rekordów; seq=echo odpytywania |
+| 11 | COLLECT_ONLINE (USB) | 0 / 255 | 6 bajtów MAC łapacza; seq=nonce |
+| 12 | COLLECT_OFFLINE (USB) | 0 / 255 | 6 bajtów MAC łapacza; seq=nonce |
+
+Rekord łapacza ma 10 bajtów: MAC nadajnika (6), RSSI int8, kanał uint8,
+wiek próbki uint16 w ms (0–2000). Licznik strat to kumulatywne uint32 od startu
+łapacza. Pusty raport jest heartbeat. Matka nadpisuje `timestamp_us` czasem
+odbioru raportu w swoim zegarze; wiek próbki liczony jest przy tworzeniu raportu
+przez łapacz. Pole RSSI nagłówka raportu jest nieużywane (0).
+
+HELLO łapacza nie przydziela miejsca w NVS. Matka obsługuje jednego łapacza;
+kolejny MAC jest ignorowany do wygaśnięcia poprzedniego (5 s bez raportu/HELLO).
+Pierwszy POLL z jego nonce wiąże łapacz z matką i jej sesją na 5 s; kolejne
+odpytywania odnawiają ten czas. Restart matki może wymagać wygaśnięcia starego
+wiązania. Po wygaśnięciu łapacz losuje nowy nonce i wraca do HELLO.
+Raport musi odpowiadać bieżącemu POLL, sesji, nonce, MAC i kanałowi, w granicach
+timeoutu CSI. Odpytywanie odbywa się najwyżej 5 razy/s i nie nakłada się
+na oczekującą wymianę CSI. Może opóźnić następny pomiar o czas odpowiedzi/timeout.
+Przeflashowany satelita przechodzący w rolę łapacza zostaje wyłączony z kolejki
+CSI; jego stare, nieaktywne mapowanie w NVS pozostaje zachowane.
 
 CRC-16/CCITT-FALSE: poly `0x1021`, init `0xFFFF`, refin=false, refout=false,
 xorout=0. Obejmuje całą ramkę bez ostatnich 2 bajtów CRC. Wektor ASCII `123456789`

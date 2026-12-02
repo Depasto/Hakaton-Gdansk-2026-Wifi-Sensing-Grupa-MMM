@@ -21,15 +21,15 @@ def main() -> None:
     parser.add_argument("--pairs", type=int, help="Zakończ po podanej liczbie pełnych par")
     parser.add_argument("--satellite", type=int, help="Odbieraj/analizuj tylko wskazane ID satelity")
     parser.add_argument("--device-sensing", metavar="CONFIG", help="Demo: ruch CSI → grupy MAC; konfiguracja DeviceSensing/demo_config.json")
-    parser.add_argument("--device-source", choices=("wifi", "esp"), default="wifi",
-                        help="Źródło MAC/RSSI w demo: karta Wi-Fi albo łapacz ESP przez matkę")
+    # Accept earlier launch commands; ESP is now the sole source.
+    parser.add_argument("--device-source", choices=("esp",), default="esp", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.baud <= 0 or (args.pairs is not None and args.pairs <= 0):
         parser.error("--baud i --pairs muszą być dodatnie")
     if args.satellite is not None and not 2 <= args.satellite <= 254:
         parser.error("ID satelity musi być w zakresie 2–254")
     if args.device_sensing and (not args.port or args.satellite is None):
-        parser.error("--device-sensing wymaga --port i --satellite; odtwarzanie BIN nie jest zsynchronizowane z Wi-Fi na żywo")
+        parser.error("--device-sensing wymaga --port i --satellite; demo wymaga pomiarów ESP na żywo")
     # Prevent truncating a replay file, or opening both exports onto the same file.
     from pathlib import Path
     paths = [Path(p).resolve() for p in (args.input, args.bin, args.csv) if p]
@@ -41,7 +41,7 @@ def main() -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         from DeviceSensing.demo import DemoRuntime
         try:
-            demo = DemoRuntime(args.device_sensing, args.satellite, output=lambda text: print(text, flush=True), source=args.device_source)
+            demo = DemoRuntime(args.device_sensing, args.satellite, output=lambda text: print(text, flush=True))
             if demo.config_path in paths or demo.store.path.resolve() in paths:
                 parser.error("Eksport CSI nie może nadpisać konfiguracji demo ani zapisanych grup.")
         except (ValueError, OSError) as exc:
@@ -56,8 +56,9 @@ def main() -> None:
     plot = None
     if args.plot:
         from .plot import LivePlot
-        plot = LivePlot(collector=args.device_source == "esp",
-                        infrastructure=demo.config["infrastructure_macs"] if demo is not None else ())
+        plot = LivePlot(collector=True,
+                        infrastructure=demo.config["infrastructure_macs"] if demo is not None else (),
+                        recognized_macs=demo.config["recognized_macs"] if demo is not None else ())
         if demo is not None:
             def demo_output(text):
                 print(text, flush=True)

@@ -3,13 +3,11 @@ from collections import OrderedDict
 from contextlib import AbstractContextManager
 from dataclasses import fields
 import json
-import math
 from pathlib import Path
-from queue import Empty, Full, Queue
 import select
 import signal
 import sys
-from threading import Event, Thread
+from threading import Event
 import time
 
 from .anomaly_engine import compare_group
@@ -21,21 +19,19 @@ from .scan_session import SessionEngine, SessionSettings
 def load_config(path):
     path = Path(path).resolve()
     config = json.loads(path.read_text(encoding="utf-8"))
-    required = {"interface", "channels", "channel_dwell_seconds", "infrastructure_macs", "groups_file", "analysis"}
-    if not isinstance(config, dict) or set(config) != required:
+    required = {"infrastructure_macs", "groups_file", "analysis"}
+    if not isinstance(config, dict) or not required <= set(config) or set(config) - required - {"recognized_macs"}:
         raise ValueError("Konfiguracja demo wymaga pól: " + ", ".join(sorted(required)))
-    if config["interface"] is not None and (not isinstance(config["interface"], str) or not config["interface"] or config["interface"].startswith("-")):
-        raise ValueError("interface musi być nazwą karty lub null.")
-    channels = config["channels"]
-    if channels is not None and (not isinstance(channels, list) or not channels or
-                                 any(type(c) is not int or not 1 <= c <= 13 for c in channels)):
-        raise ValueError("channels musi być null lub niepustą listą kanałów 1–13.")
-    dwell = config["channel_dwell_seconds"]
-    if type(dwell) not in (int, float) or not math.isfinite(dwell) or dwell < 0.1:
-        raise ValueError("channel_dwell_seconds musi wynosić co najmniej 0.1 s.")
     if not isinstance(config["infrastructure_macs"], list):
         raise ValueError("infrastructure_macs musi być listą MAC.")
     config["infrastructure_macs"] = [normalize_mac(mac) for mac in config["infrastructure_macs"]]
+    recognized = config.get("recognized_macs", [])
+    if not isinstance(recognized, list) or len(recognized) > 3:
+        raise ValueError("recognized_macs musi być listą maksymalnie 3 MAC.")
+    recognized = [normalize_mac(mac) for mac in recognized]
+    if len(set(recognized)) != len(recognized) or set(recognized) & set(config["infrastructure_macs"]):
+        raise ValueError("recognized_macs musi zawierać różne MAC spoza infrastruktury.")
+    config["recognized_macs"] = recognized
     if not isinstance(config["groups_file"], str) or not config["groups_file"]:
         raise ValueError("groups_file musi być niepustą ścieżką.")
     config["groups_file"] = (path.parent / config["groups_file"]).resolve()
@@ -49,10 +45,7 @@ def load_config(path):
 
 
 class DemoRuntime(AbstractContextManager):
-    def __init__(self, path, satellite, output=print, input_stream=None, clock=time.monotonic, source="wifi"):
-        if source not in ("wifi", "esp"):
-            raise ValueError("Nieznane źródło MAC/RSSI.")
-        self.source = source
+    def __init__(self, path, satellite, output=print, input_stream=None, clock=time.monotonic):
         self.collector_key = None
         self.collector_sequence = None
         self.collector_drops = None
@@ -66,10 +59,6 @@ class DemoRuntime(AbstractContextManager):
         self.store = GroupStore(self.config["groups_file"])
         self.store.load()  # Fail before touching hardware if an existing file is corrupt.
         self.stop = Event()
-        self.observations = Queue(maxsize=4096)
-        self.overflow = Event()
-        self.failure = None
-        self.thread = None
         self.handlers = {}
         self.pending = OrderedDict()
         self.last_state = None
@@ -129,53 +118,20 @@ class DemoRuntime(AbstractContextManager):
             self.output(f"Błąd komendy: {exc}")
 
     def __enter__(self):
-        if self.source == "esp":
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                self.handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
-            self.output(f"DEMO: łapacz ESP → matka → USB; satelita {self.satellite}.")
-            self.output("Czekam na raporty łapacza i kalibrację CSI. Komendy: save NUMER, discard NUMER, groups, quit.")
-            return self
-        from .scanner import MetadataExtractor, WifiScanner, detect_interfaces, select_interface
-        interfaces = detect_interfaces()
-        interface = select_interface(interfaces, self.config["interface"])
-        extractor = MetadataExtractor([], self.config["infrastructure_macs"], discover=True)
-        scanner = WifiScanner(interface, extractor, self.config["channel_dwell_seconds"], channels=self.config["channels"])
-
-        def receive(observation):
-            try:
-                self.observations.put_nowait((self.clock(), observation))
-            except Full:
-                self.overflow.set()
-
-        def scan():
-            try:
-                scanner.scan(interfaces, self.stop, receive)
-            except Exception as exc:
-                self.failure = exc
-                self.stop.set()
-
         try:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 self.handlers[sig] = signal.signal(sig, lambda *_: self.stop.set())
-            self.thread = Thread(target=scan, name="wifi-metadata")
-            self.thread.start()
         except BaseException:
             self.__exit__(*sys.exc_info())
             raise
-        self.output(f"DEMO: {interface.name}; satelita {self.satellite}; automatyczne wykrywanie MAC.")
-        self.output("Czekam na kalibrację i stabilną ciszę. Komendy: save NUMER, discard NUMER, groups, quit.")
+        self.output(f"DEMO: łapacz ESP → matka → USB; satelita {self.satellite}.")
+        self.output("Czekam na raporty łapacza i kalibrację CSI. Komendy: save NUMER, discard NUMER, groups, quit.")
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.stop.set()
         try:
-            if self.thread is not None and self.thread.ident is not None:
-                self.thread.join(timeout=30)
-                if self.thread.is_alive():
-                    raise RuntimeError("Wątek skanera nie zakończył pracy; sprawdź stan karty.")
             self.engine.invalidate("Program zakończono przed końcem sesji.")
-            if self.failure is not None:
-                raise RuntimeError(f"Skaner Wi-Fi: {self.failure}") from self.failure
         finally:
             for sig, previous in self.handlers.items():
                 signal.signal(sig, previous)
@@ -183,22 +139,11 @@ class DemoRuntime(AbstractContextManager):
         return False
 
     def tick(self):
-        if self.failure is not None:
-            raise RuntimeError(f"Skaner Wi-Fi: {self.failure}") from self.failure
-        if self.overflow.is_set():
-            self.overflow.clear()
-            self.engine.invalidate("Przepełnienie kolejki Wi-Fi; okno pomiarowe niekompletne.")
-        for _ in range(4096):
-            try:
-                received_at, observation = self.observations.get_nowait()
-            except Empty:
-                break
-            self.engine.observe(observation, received_at)
-        if self.source == "esp" and (self.collector_last is None or self.clock() - self.collector_last > 1):
+        if self.collector_last is None or self.clock() - self.collector_last > 1:
             self.engine.invalidate("Brak aktualnych raportów łapacza ESP.")
             self.collector_last = None
         self.engine.tick()
-        # Terminal commands do not block CSI reception or the scanner thread.
+        # Terminal commands do not block USB reception.
         if self.input.isatty() and select.select([self.input], [], [], 0)[0]:
             self.command(self.input.readline())
 
@@ -211,12 +156,11 @@ class DemoRuntime(AbstractContextManager):
         if states != self.last_state:
             self.output("CSI: " + " / ".join(states))
             self.last_state = states
-        if self.source == "esp":
-            if self.collector_last is None:
-                return
-            if self.collector_key[:2] != frame.link_key[:2]:
-                self.engine.invalidate("CSI i łapacz pochodzą z różnych sesji matki.")
-                return
+        if self.collector_last is None:
+            return
+        if self.collector_key[:2] != frame.link_key[:2]:
+            self.engine.invalidate("CSI i łapacz pochodzą z różnych sesji matki.")
+            return
         self.engine.detection(frame.link_key, frame.timestamp_us, states)
 
     def status(self, frame):
@@ -242,13 +186,11 @@ class DemoRuntime(AbstractContextManager):
     def collector_status(self, frame):
         from host.wifi_sensing.protocol import COLLECT_OFFLINE
         self.status(frame)  # Exclude this ESP MAC from candidate groups.
-        if self.source == "esp" and frame.frame_type == COLLECT_OFFLINE:
+        if frame.frame_type == COLLECT_OFFLINE:
             self.engine.invalidate("Łapacz ESP offline lub uruchomiony ponownie.")
             self.collector_last = None
 
     def collector_report(self, frame):
-        if self.source != "esp":
-            return
         from host.wifi_sensing.protocol import collector_records
         records = collector_records(frame)
         now = self.clock()

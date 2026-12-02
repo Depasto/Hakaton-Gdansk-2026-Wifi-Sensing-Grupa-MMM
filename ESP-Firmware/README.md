@@ -162,19 +162,20 @@ python -m wifi_sensing --input calosc.bin --plot
 
 Stany detektora: `warming_up`, `calibrating`, `quiet`, `motion`, `invalid`.
 
-Opcjonalne demo łączące ruch CSI z grupowaniem MAC przez kartę Wi-Fi w Monitor
-Mode uruchamia się z katalogu głównego repozytorium:
+Demo łączące ruch CSI z grupowaniem MAC z łapacza ESP uruchamia się z głównego
+katalogu repozytorium:
 
 ```bash
-.venv/bin/python -m pip install -r host/requirements.txt -r DeviceSensing/requirements.txt
-sudo .venv/bin/python -m host.wifi_sensing --port /dev/ttyUSB0 --satellite 2 --device-sensing DeviceSensing/demo_config.json
+.venv/bin/python -m pip install -r host/requirements.txt
+.venv/bin/python -m host.wifi_sensing --port /dev/ttyUSB0 --satellite 2 \
+  --device-sensing DeviceSensing/demo_config.json --plot
 ```
 
-Ten sam proces odbiera USB i uruchamia detektor; wątek DeviceSensing zbiera tylko
-nagłówki Wi-Fi. Demo wymaga jednego wybranego satelity i źródła na żywo. Po
-`GOTOWY` przejście wyzwala sesję, a `save NUMER` zatwierdza zapis grupy. Szczegóły
-kanałów, progów, komend i ograniczeń: [DeviceSensing/README.md](../DeviceSensing/README.md).
-Bez `--device-sensing` dotychczasowe działanie programu pozostaje dostępne.
+Jeden proces odbiera CSI i MAC/RSSI przez USB matki. Demo wymaga wybranego satelity
+oraz źródła na żywo. Po `GOTOWY` przejście wyzwala sesję, a `save NUMER` zatwierdza
+zapis grupy. Wspólne okno pokazuje ruch i tabelę MAC. Szczegóły kanałów, progów,
+komend i ograniczeń: [DeviceSensing/README.md](../DeviceSensing/README.md).
+Bez `--device-sensing` program wyświetla pomiary bez grupowania.
 
 Zdarzenia urządzeń: `satellite_online`, `satellite_offline`, `registry_full`.
 Matka wysyła status przy zmianie oraz snapshot wszystkich zapamiętanych urządzeń

@@ -14,7 +14,7 @@ class LivePlot:
     MAX_DEVICES = 256
     DISPLAY_ROWS = 10
 
-    def __init__(self, collector=False, infrastructure=(), clock=time.monotonic):
+    def __init__(self, collector=False, infrastructure=(), clock=time.monotonic, recognized_macs=()):
         plt.ion()
         self.figure = plt.figure(figsize=(14, 8))
         self.figure.canvas.manager.set_window_title("Wi-Fi Sensing — ruch i MAC")
@@ -22,6 +22,7 @@ class LivePlot:
         self.panels = {}
         self.show_collector = collector
         self.infrastructure = set(infrastructure)
+        self.recognized_macs = frozenset(mac.lower() for mac in recognized_macs)
         self.devices = {}
         self.collector_key = None
         self.collector_seq = None
@@ -142,7 +143,7 @@ class LivePlot:
                 mac, str(d["rssi"]), str(d["channel"]), str(d["samples"]), f"{now - d['seen']:.1f} s"
             ] for mac, d in rows], colLabels=["MAC", "dBm", "Kanał", "Próbki", "Wiek"],
                 colWidths=[0.47, 0.12, 0.12, 0.13, 0.16], cellLoc="center",
-                bbox=[0, 0.80 - 0.058 * (len(rows) + 1), 1, 0.058 * (len(rows) + 1)])
+                bbox=[0, 0.80 - 0.05 * (len(rows) + 1), 1, 0.05 * (len(rows) + 1)])
             table.auto_set_font_size(False)
             table.set_fontsize(9)
             for (row, column), cell in table.get_celld().items():
@@ -156,6 +157,9 @@ class LivePlot:
             hint = ("Raporty dochodzą. Zapewnij aktywność urządzeń\nw paśmie 2,4 GHz na kanale łapacza."
                     if fresh else "Włącz łapacz i sprawdź połączenie z matką.\nUSB komputera musi być podłączone do matki.")
             ax.text(0, 0.68, hint, transform=ax.transAxes, fontsize=11, va="top", linespacing=1.7)
+        if fresh and self.recognized_macs and self.recognized_macs <= self.devices.keys():
+            ax.text(0, 0.80 - 0.05 * (len(rows) + 1) - 0.055, "Użytkownik rozpoznany",
+                    transform=ax.transAxes, fontsize=14, fontweight="bold", color="#237a3b", va="top")
         note = "Brak próbki nie oznacza nieobecności urządzenia."
         if len(self.devices) > self.DISPLAY_ROWS:
             note = f"Pokazano {self.DISPLAY_ROWS} z {len(self.devices)} adresów.\n" + note

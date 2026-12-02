@@ -29,7 +29,7 @@ class EspCollectorTests(unittest.TestCase):
         self.path.write_text(json.dumps(config))
         self.now = 0.0
         self.lines = []
-        self.demo = DemoRuntime(self.path, 2, self.lines.append, StringIO(), lambda: self.now, source="esp")
+        self.demo = DemoRuntime(self.path, 2, self.lines.append, StringIO(), lambda: self.now)
 
     def report(self, seq=1, records=None, boot=123, dropped=0, session=1):
         payload = struct.pack("<II", boot, dropped)
@@ -70,12 +70,14 @@ class EspCollectorTests(unittest.TestCase):
         self.assertFalse(self.demo.store.path.exists())
         self.demo.command("save 1")
         self.assertEqual(self.demo.store.load()[0]["macs"], MACS[:2])
+        from DeviceSensing.group_engine import GroupResult
+        self.demo._event("result", 2, GroupResult(tuple(MACS[:2]), "high", "repeat"))
+        self.assertTrue(any("SESJA 2: OK" in line for line in self.lines))
 
-    def test_esp_mode_never_imports_scanner_and_restores_signals(self):
+    def test_default_runtime_needs_no_scapy_and_restores_signals(self):
         previous = signal.getsignal(signal.SIGTERM)
         with patch.dict(sys.modules, {"DeviceSensing.scanner": None, "scapy": None}):
             with self.demo:
-                self.assertIsNone(self.demo.thread)
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
                 self.assertTrue(self.demo.stop.is_set())
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
@@ -173,7 +175,7 @@ class EspCollectorTests(unittest.TestCase):
         ) as serial, patch("DeviceSensing.demo.DemoRuntime", return_value=demo) as runtime, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             main()
         serial.assert_called_once()
-        self.assertEqual(runtime.call_args.kwargs["source"], "esp")
+        self.assertNotIn("source", runtime.call_args.kwargs)
         demo.collector_report.assert_called_once()
         demo.collector_status.assert_called_once()
         demo.detection.assert_called_once()

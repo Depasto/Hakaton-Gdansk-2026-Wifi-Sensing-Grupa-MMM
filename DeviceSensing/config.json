@@ -1,8 +1,0 @@
-{
-  "interface": null,
-  "authorized_macs": [],
-  "infrastructure_macs": [],
-  "channel_dwell_seconds": 0.5,
-  "device_ttl_seconds": 30,
-  "rssi_history_size": 30
-}

@@ -66,7 +66,7 @@ Zakończ `Ctrl+C` przed następnym poleceniem. Jeden program może czytać port 
 
 ```bash
 .venv/bin/python -m host.wifi_sensing --port /dev/ttyUSB0 --satellite 2 \
-  --device-sensing DeviceSensing/demo_config.json --device-source esp --plot
+  --device-sensing DeviceSensing/demo_config.json --plot
 ```
 
 W jednym oknie zobaczysz wykres CSI z progami i napisem **RUCH / BRAK RUCHU**
@@ -75,10 +75,14 @@ Panel odróżnia brak raportów łapacza od raportów bez wykrytych MAC. Adresy 
 po 10 s bez próbki; tabela pokazuje do 10 najświeższych adresów i łączną liczbę.
 Licznik próbek rośnie od pojawienia się danego adresu w tabeli pamięci.
 Na dole okna pojawiają się komunikaty sesji i propozycja grupy. Komendę `save`
-wpisuj w terminalu. Sam podgląd bez grupowania: dodaj `--plot --device-source esp`
+wpisuj w terminalu. Sam podgląd bez grupowania: dodaj `--plot`
 do polecenia z kroku 3. Firmware nie wymaga ponownego wgrywania dla tego widoku.
 
-Użyj ID faktycznego satelity z `satellite_online`. Bez `sudo`, Scapy i Monitor Mode.
+W demo pod tabelą pojawi się **„Użytkownik rozpoznany”**, jeśli oba telefony
+z listy `recognized_macs` w `demo_config.json` były widoczne w ostatnich 10 s
+i raporty łapacza nadal dochodzą. Napis znika, gdy dane przestaną być aktualne.
+
+Użyj ID faktycznego satelity z `satellite_online`. Bez `sudo`; źródłem MAC/RSSI jest domyślnie łapacz ESP.
 Stój nieruchomo podczas kalibracji, poczekaj na `GOTOWY`, przejdź z 1–3 aktywnymi
 urządzeniami i poczekaj na wynik sesji. Zapis: `save 1` (numer z wyniku), podgląd:
 `groups`, koniec: `quit` lub `Ctrl+C`. Wzorce nie są nadpisywane automatycznie.

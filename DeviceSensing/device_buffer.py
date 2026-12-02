@@ -1,4 +1,4 @@
-"""Bounded metadata buffer, owned by the scanner's single execution thread."""
+"""Bounded metadata buffer, owned by the host's event loop."""
 
 from collections import deque
 from dataclasses import dataclass

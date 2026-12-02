@@ -67,6 +67,29 @@ class DashboardTests(unittest.TestCase):
         self.plot.collector_report(report(2, [(MAC, -40, 0)]))
         self.assertFalse(self.plot.devices)
 
+    def test_recognition_requires_both_recent_macs_and_live_collector(self):
+        phones = ("60:ff:12:60:a4:85", "dc:c4:9c:6c:65:a6")
+        plt.close(self.plot.figure)
+        self.plot = LivePlot(collector=True, clock=lambda: self.now,
+                             recognized_macs=[mac.upper() for mac in phones])
+        self.addCleanup(plt.close, self.plot.figure)
+        self.assertNotIn("Użytkownik rozpoznany", self.texts())
+        self.plot.collector_report(report(1, [(phones[0], -45, 0), (MAC, -40, 0)]))
+        self.assertNotIn("Użytkownik rozpoznany", self.texts())
+        self.plot.collector_report(report(2, [(phones[1], -50, 0)]))
+        self.assertIn("Użytkownik rozpoznany", self.texts())
+        self.now += 1.1  # Stored MACs alone cannot keep recognition active.
+        self.assertNotIn("Użytkownik rozpoznany", self.texts())
+        self.plot.collector_report(report(3))
+        self.assertIn("Użytkownik rozpoznany", self.texts())
+        self.now += 10.1  # Refreshing only one phone is insufficient.
+        self.plot.collector_report(report(4, [(phones[1], -49, 0)]))
+        self.assertNotIn("Użytkownik rozpoznany", self.texts())
+        self.plot.collector_report(report(5, [(phones[0], -46, 0)]))
+        self.assertIn("Użytkownik rozpoznany", self.texts())
+        self.plot.collector_report(report(1, boot=456))
+        self.assertNotIn("Użytkownik rozpoznany", self.texts())
+
     def test_restart_offline_and_buffer_bound(self):
         self.plot.MAX_DEVICES = 2
         addresses = [f"02:11:22:33:44:{i:02x}" for i in range(3)]

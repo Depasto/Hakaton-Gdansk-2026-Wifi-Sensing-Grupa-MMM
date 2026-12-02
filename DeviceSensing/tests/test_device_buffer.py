@@ -2,7 +2,7 @@ from dataclasses import FrozenInstanceError
 import unittest
 
 from DeviceSensing.device_buffer import DeviceBuffer
-from DeviceSensing.scanner import Observation
+from DeviceSensing.metadata import Observation
 
 
 MAC = "02:11:22:33:44:55"

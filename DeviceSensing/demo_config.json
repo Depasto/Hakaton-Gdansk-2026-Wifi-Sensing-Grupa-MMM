@@ -1,8 +1,9 @@
 {
-  "interface": null,
-  "channels": null,
-  "channel_dwell_seconds": 0.1,
   "infrastructure_macs": [],
+  "recognized_macs": [
+    "60:FF:12:60:A4:85",
+    "DC:C4:9C:6C:65:A6"
+  ],
   "groups_file": "groups.json",
   "analysis": {
     "pre_seconds": 4,

@@ -21,7 +21,7 @@ class Detection:
 
 
 class MotionDetector:
-    def __init__(self, window: int = 20, calibration: int = 100, multiplier: float = 6.0):
+    def __init__(self, window: int = 20, calibration: int = 100, multiplier: float = 8.0):
         if window < 2 or calibration < 10 or not np.isfinite(multiplier) or multiplier <= 0:
             raise ValueError("window >= 2, calibration >= 10, multiplier > 0 required")
         self.window = deque(maxlen=window)

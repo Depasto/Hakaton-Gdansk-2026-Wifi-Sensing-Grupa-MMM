@@ -83,6 +83,9 @@ z listy `recognized_macs` w `demo_config.json` były widoczne w ostatnich 10 s
 i raporty łapacza nadal dochodzą. Napis znika, gdy dane przestaną być aktualne.
 
 Użyj ID faktycznego satelity z `satellite_online`. Bez `sudo`; źródłem MAC/RSSI jest domyślnie łapacz ESP.
+Domyślny mnożnik progu ruchu wynosi **8** (wcześniej 6). Wyższy mnożnik zwiększa
+margines ponad tłem z kalibracji. Można go ustawić przez `--multiplier 8`;
+po zmianie uruchom program ponownie i podczas kalibracji stój nieruchomo.
 Stój nieruchomo podczas kalibracji, poczekaj na `GOTOWY`, przejdź z 1–3 aktywnymi
 urządzeniami i poczekaj na wynik sesji. Zapis: `save 1` (numer z wyniku), podgląd:
 `groups`, koniec: `quit` lub `Ctrl+C`. Wzorce nie są nadpisywane automatycznie.
